@@ -9,6 +9,7 @@ use drivemount_core::manager::MountManager;
 use drivemount_win::events::{Handlers, SessionEnd, SystemEvent, SystemEvents};
 use tokio::runtime::Handle;
 use tokio::sync::mpsc;
+use tokio::time::error::Elapsed;
 use tokio::time::timeout;
 use tracing::{debug, info, warn};
 
@@ -93,8 +94,7 @@ fn end_session(runtime: &Handle, manager: &MountManager, how: SessionEnd) {
         "the Windows session is ending, so unmounting everything"
     );
     let started = Instant::now();
-    let unmounted = runtime.block_on(timeout(SIGNING_OUT, manager.shutdown()));
-    match unmounted {
+    match wait_up_to(runtime, SIGNING_OUT, manager.shutdown()) {
         Ok(()) => info!(took = ?started.elapsed(), "unmounted everything for the session's end"),
         Err(_) => warn!(limit = ?SIGNING_OUT, "a drive was still unmounting at the session's end"),
     }
@@ -106,6 +106,16 @@ fn end_session(runtime: &Handle, manager: &MountManager, how: SessionEnd) {
     if let Err(error) = quitting {
         debug!(%error, "the window has gone");
     }
+}
+
+/// Waits for `work` on a thread outside the runtime, such as the window's. The timer is made in the
+/// runtime, as made outside it, it panics for want of one.
+fn wait_up_to<T>(
+    runtime: &Handle,
+    limit: Duration,
+    work: impl Future<Output = T>,
+) -> Result<T, Elapsed> {
+    runtime.block_on(async { timeout(limit, work).await })
 }
 
 #[cfg(test)]
@@ -162,6 +172,22 @@ mod tests {
 
         drop(nudges);
         settling.await.unwrap();
+    }
+
+    /// The session's end comes on the window's thread, which is not in the runtime.
+    #[test]
+    fn waiting_works_on_a_thread_outside_the_runtime() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let handle = runtime.handle().clone();
+        let (done, timed_out) = std::thread::spawn(move || {
+            let done = wait_up_to(&handle, Duration::from_secs(5), async { 7 });
+            let timed_out = wait_up_to(&handle, QUIET, std::future::pending::<()>());
+            (done, timed_out)
+        })
+        .join()
+        .expect("no panic for want of a runtime");
+        assert_eq!(done.unwrap(), 7);
+        assert!(timed_out.is_err());
     }
 
     #[tokio::test]
