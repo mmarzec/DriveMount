@@ -945,7 +945,7 @@ impl Inner {
         let window = window.window();
         window.set_minimized(false);
         window.with_winit_window(winit::window::Window::focus_window);
-        self.watch_other_drives();
+        self.watch_windows_drives();
     }
 
     fn show_current_prompt(&self) {

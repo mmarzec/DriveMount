@@ -4,6 +4,7 @@
 //! taken apart in the right order. `examples/connect.rs` runs the same thing on scratch files.
 
 mod engine;
+mod space;
 mod system;
 mod ui_clock;
 
@@ -461,6 +462,11 @@ fn run_logged(
             .inspect_err(|error| tracing::debug!(%error, "could not list the other network drives"))
             .ok()
     });
+    ui.set_space_reader(space::reader(
+        runtime.handle().clone(),
+        Arc::new(post_to_window),
+        drivemount_win::drives::space,
+    ));
     let licences = std::env::current_exe()
         .ok()
         .and_then(|exe| Some(exe.parent()?.join("THIRD-PARTY-LICENSES.html")));

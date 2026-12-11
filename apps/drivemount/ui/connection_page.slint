@@ -6,7 +6,7 @@
 
 import { ScrollView } from "std-widgets.slint";
 import { Theme, Icons, Icon, AppButton, Card, Field } from "theme.slint";
-import { EntryKind, PrimaryAction, RowStatus, RowTexts, StatusIcon } from "rows.slint";
+import { EntryKind, PrimaryAction, RowStatus, RowTexts, SpaceBar, SpaceColours, SpaceLevel, StatusIcon } from "rows.slint";
 
 export enum LoginKind { password, key-file, agent, ask, windows-user }
 
@@ -29,6 +29,12 @@ export struct PageView {
     letter-is-live: bool,
     primary: PrimaryAction,
     primary-enabled: bool,
+    // The room left on its drive, as on its row.
+    has-space: bool,
+    space-used: float,
+    space-text: string,
+    space-level: SpaceLevel,
+    space-is-stale: bool,
     can-open: bool,
     can-edit: bool,
     can-delete: bool,
@@ -141,6 +147,23 @@ export component ConnectionPage {
                     font-size: Theme.small-size;
                     color: root.is-external ? Theme.text-muted
                         : root.view.status == RowStatus.error || !root.is-profile ? Theme.red : Theme.text-muted;
+                }
+
+                if root.view.has-space: VerticalLayout {
+                    padding-top: 2px;
+                    spacing: 4px;
+                    opacity: root.view.space-is-stale ? 0.5 : 1;
+
+                    Text {
+                        text: root.view.space-text;
+                        font-size: Theme.small-size;
+                        color: SpaceColours.text(root.view.space-level);
+                    }
+
+                    SpaceBar {
+                        used: root.view.space-used;
+                        level: root.view.space-level;
+                    }
                 }
             }
 

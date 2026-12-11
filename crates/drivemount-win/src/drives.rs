@@ -1,16 +1,16 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! Which drive letters are free (FR-MNT-03).
+//! Which drive letters are free (FR-MNT-03), and how much room a drive has left.
 
 use std::io;
 
 use drivemount_vfs::DriveLetter;
 use windows::Win32::Foundation::{ERROR_NOT_CONNECTED, MAX_PATH, WIN32_ERROR};
 use windows::Win32::NetworkManagement::WNet::WNetGetConnectionW;
-use windows::Win32::Storage::FileSystem::GetLogicalDrives;
+use windows::Win32::Storage::FileSystem::{GetDiskFreeSpaceExW, GetLogicalDrives};
 use windows::core::{PCWSTR, PWSTR};
 
-use crate::wide;
+use crate::{os_error, wide};
 
 /// Whether a letter is free: not in `GetLogicalDrives()` and not a network connection, even a
 /// remembered one that is not connected now, which `GetLogicalDrives()` may not list (spike M0-1).
@@ -27,6 +27,36 @@ pub fn is_letter_free(letter: DriveLetter) -> io::Result<bool> {
         return Err(io::Error::last_os_error());
     }
     Ok(!in_mask(present, letter) && !is_network_taken(connection_status(letter)))
+}
+
+/// The size of a drive and the room left on it, as Windows gives them to this user.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Space {
+    /// Its size, in bytes.
+    pub total: u64,
+    /// What this user may still write, in bytes: less than what is free under a quota.
+    pub free: u64,
+}
+
+/// The size of the drive on `letter` and the room left on it. **Blocks**, for as long as the
+/// server takes to answer a network drive: never call it on the UI thread.
+///
+/// # Errors
+/// The error from `GetDiskFreeSpaceExW`, as for a letter with no drive on it.
+pub fn space(letter: DriveLetter) -> io::Result<Space> {
+    let root = wide(format!("{letter}\\"));
+    let (mut free, mut total) = (0u64, 0u64);
+    // SAFETY: `root` is nul-terminated, and it and the two counts outlive the call.
+    unsafe {
+        GetDiskFreeSpaceExW(
+            PCWSTR(root.as_ptr()),
+            Some(&raw mut free),
+            Some(&raw mut total),
+            None,
+        )
+    }
+    .map_err(|error| os_error(&error))?;
+    Ok(Space { total, free })
 }
 
 /// Whether `GetLogicalDrives`' mask has this letter: bit 0 is A.
@@ -97,6 +127,21 @@ mod tests {
         let drive = std::env::var("SystemDrive").unwrap();
         let system = DriveLetter::new(drive.chars().next().unwrap()).unwrap();
         assert!(!is_letter_free(system).unwrap());
+    }
+
+    #[test]
+    fn the_system_drive_has_a_size() {
+        let drive = std::env::var("SystemDrive").unwrap();
+        let system = DriveLetter::new(drive.chars().next().unwrap()).unwrap();
+        let space = space(system).unwrap();
+        assert!(space.total > 0);
+        assert!(space.free <= space.total);
+    }
+
+    #[test]
+    fn a_letter_with_no_drive_has_no_size() {
+        let _letters = lock_letters();
+        assert!(space(free_letter()).is_err());
     }
 
     #[test]

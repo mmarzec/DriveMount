@@ -4,7 +4,7 @@ DriveMount is a Windows desktop application to easily manage, mount and unmount 
 
 It is a native Rust program built on [WinFsp](https://winfsp.dev). It needs no external SSHFS tooling and runs as a normal, unelevated user process.
 
-![The DriveMount main window, with six connections: three mounted, one reconnecting and two not mounted](docs/images/main-window.png)
+![The DriveMount main window, with six connections: three mounted, each with a bar showing its free space, one reconnecting and two not mounted](docs/images/main-window.png)
 
 ## User guide
 

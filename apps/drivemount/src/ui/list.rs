@@ -9,14 +9,102 @@ use std::collections::{BTreeSet, HashMap};
 use drivemount_core::config::{Config, Settings, UnreadableProfile};
 use drivemount_core::manager::{MountDetail, MountEvent, MountState};
 use drivemount_core::profile::{DEFAULT_PORT, DriveChoice, Profile, Protocol};
-use drivemount_vfs::{DriveLetter, MountError};
+use drivemount_vfs::{DriveLetter, FsStats, MountError};
 use uuid::Uuid;
 
 use super::notices::{Notice, notice};
 
 /// Logical pixels. Fixed, so that where a row is can be worked out without laying it out, which is
-/// how the selection is kept in view. Every row is one line: what does not fit is on its page.
-const ROW_HEIGHT: f32 = 44.0;
+/// how the selection is kept in view. Every row is one line, with room under it for a mounted drive's
+/// free-space bar, so that a row keeps its height as it mounts: what does not fit is on its page.
+const ROW_HEIGHT: f32 = 54.0;
+
+/// Below this share of a drive free, its bar is amber.
+const LOW_SPACE: f64 = 0.15;
+/// Below this share, red.
+const CRITICAL_SPACE: f64 = 0.05;
+
+/// The size of a mounted drive and the room left on it, as Windows reported them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct DriveSpace {
+    /// Its size, in bytes.
+    pub total: u64,
+    /// What the user may still write, in bytes.
+    pub free: u64,
+}
+
+/// How full a drive is, which colours its bar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SpaceLevel {
+    /// Room enough.
+    Fine,
+    /// Less than [`LOW_SPACE`] of it free.
+    Low,
+    /// Less than [`CRITICAL_SPACE`] of it free.
+    Critical,
+}
+
+impl DriveSpace {
+    /// A reading, unless it says nothing: a size of 0, or what an SFTP server that cannot tell
+    /// makes up so that Windows' copies never stop (spec §5.7).
+    pub(super) fn known(total: u64, free: u64) -> Option<Self> {
+        let placeholder = FsStats::PLACEHOLDER;
+        if total == 0 || (total == placeholder.total_bytes && free == placeholder.free_bytes) {
+            return None;
+        }
+        Some(Self {
+            total,
+            free: free.min(total),
+        })
+    }
+
+    /// The share of it in use, from 0 to 1.
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "a share for a bar: 53 bits is precision enough"
+    )]
+    pub(super) fn used(self) -> f64 {
+        1.0 - self.free as f64 / self.total as f64
+    }
+
+    pub(super) fn level(self) -> SpaceLevel {
+        let free = 1.0 - self.used();
+        if free < CRITICAL_SPACE {
+            SpaceLevel::Critical
+        } else if free < LOW_SPACE {
+            SpaceLevel::Low
+        } else {
+            SpaceLevel::Fine
+        }
+    }
+}
+
+/// A size as Explorer shows one: in units of 1024, with one decimal under 10 and none from there,
+/// and no ".0". Unit names are the same in every language Windows has, so they are not translated.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "a size to read, to three figures at most"
+)]
+pub(super) fn size_text(bytes: u64) -> String {
+    const UNITS: [&str; 6] = ["KB", "MB", "GB", "TB", "PB", "EB"];
+    if bytes < 1024 {
+        return format!("{bytes} B");
+    }
+    let mut value = bytes as f64 / 1024.0;
+    let mut unit = 0;
+    // 1023.95 KB would round to "1024 KB": that is 1 MB.
+    while value >= 1023.95 && unit + 1 < UNITS.len() {
+        value /= 1024.0;
+        unit += 1;
+    }
+    let text = if value < 9.95 {
+        format!("{value:.1}")
+    } else {
+        format!("{value:.0}")
+    };
+    let text = text.strip_suffix(".0").unwrap_or(&text);
+    format!("{text} {}", UNITS[unit])
+}
 
 /// Which thing a list item is, so that the selection stays on it when the list changes.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -115,6 +203,10 @@ pub(super) struct ProfileItem {
     pub primary: Primary,
     /// Whether its button works now.
     pub primary_enabled: bool,
+    /// The room left on its drive, while it has one and Windows could say.
+    pub space: Option<DriveSpace>,
+    /// Whether that reading is from before the drive was lost or began to go, so is shown dimmed.
+    pub space_is_stale: bool,
     /// Whether it can be opened in Explorer.
     pub can_open: bool,
     /// The folder on the drive Explorer opens at: an SMB profile's sub-path, else empty.
@@ -187,6 +279,8 @@ pub(super) struct ListState {
     read_only: bool,
     /// What Windows last listed, whether or not FR-SET-09 shows them.
     externals: Vec<ExternalDrive>,
+    /// The room left on each mounted drive, by profile, and the letter it was read on.
+    space: HashMap<Uuid, (DriveLetter, DriveSpace)>,
 }
 
 impl ListState {
@@ -206,6 +300,8 @@ impl ListState {
             .map(|(id, _)| id)
             .collect();
         self.status
+            .retain(|id, _| config.profiles.iter().any(|profile| profile.id == *id));
+        self.space
             .retain(|id, _| config.profiles.iter().any(|profile| profile.id == *id));
         self.config = config;
         self.settle_selection();
@@ -294,7 +390,59 @@ impl ListState {
         let notice = notice(self.status.get(&event.id), event);
         self.status
             .insert(event.id, (event.state.clone(), event.detail));
+        // A reading belongs to the drive it was read on.
+        let live = live_letter(&event.state, event.detail);
+        if self
+            .space
+            .get(&event.id)
+            .is_some_and(|(letter, _)| Some(*letter) != live)
+        {
+            self.space.remove(&event.id);
+        }
         notice
+    }
+
+    /// The mounted drives whose room left is worth reading: each profile that is *Mounted*, and its
+    /// letter.
+    pub(super) fn drives_to_measure(&self) -> Vec<(Uuid, DriveLetter)> {
+        self.config
+            .profiles
+            .iter()
+            .filter_map(|profile| {
+                let (state, detail) = self.status.get(&profile.id)?;
+                match state {
+                    MountState::Mounted => Some((profile.id, detail.as_ref()?.letter)),
+                    _ => None,
+                }
+            })
+            .collect()
+    }
+
+    /// What Windows said of the room left on a profile's drive, read on `letter`; `None` if it could
+    /// not say. Kept only while the profile is still on that letter. Returns whether the list changed.
+    pub(super) fn set_space(
+        &mut self,
+        id: Uuid,
+        letter: DriveLetter,
+        space: Option<DriveSpace>,
+    ) -> bool {
+        let live = self
+            .status
+            .get(&id)
+            .and_then(|(state, detail)| live_letter(state, *detail));
+        if live != Some(letter) {
+            return false;
+        }
+        let before = self.space.get(&id).map(|(_, space)| *space);
+        match space {
+            Some(space) => {
+                self.space.insert(id, (letter, space));
+            }
+            None => {
+                self.space.remove(&id);
+            }
+        }
+        before != space
     }
 
     /// Whether toasts are on (FR-NOT-03).
@@ -505,6 +653,12 @@ impl ListState {
             },
             letter: live_letter.or(wanted),
             letter_is_live: live_letter.is_some(),
+            space: self
+                .space
+                .get(&profile.id)
+                .filter(|(letter, _)| Some(*letter) == live_letter)
+                .map(|(_, space)| *space),
+            space_is_stale: !matches!(state, MountState::Mounted),
             can_open: matches!(state, MountState::Mounted) && live_letter.is_some(),
             folder: match &profile.protocol {
                 Protocol::Smb(smb) => smb.sub_path.clone(),
@@ -1150,5 +1304,99 @@ mod tests {
             state.selected(),
             Some(&Key::Profile(state.profiles()[0].id))
         );
+    }
+
+    const GB: u64 = 1 << 30;
+
+    fn space(total: u64, free: u64) -> DriveSpace {
+        DriveSpace::known(total, free).unwrap()
+    }
+
+    #[test]
+    fn sizes_read_as_in_explorer() {
+        for (bytes, text) in [
+            (0, "0 B"),
+            (1023, "1023 B"),
+            (1024, "1 KB"),
+            (1536, "1.5 KB"),
+            (10 * 1024 - 1, "10 KB"),
+            (1024 * 1024 - 1, "1 MB"),
+            (3_328_599_654, "3.1 GB"),
+            (210 * GB, "210 GB"),
+            (1229 * GB, "1.2 TB"),
+            (4 * 1024 * GB, "4 TB"),
+            (u64::MAX, "16 EB"),
+        ] {
+            assert_eq!(size_text(bytes), text, "{bytes}");
+        }
+    }
+
+    #[test]
+    fn a_reading_that_says_nothing_is_none() {
+        assert_eq!(DriveSpace::known(0, 0), None);
+        let made_up = FsStats::PLACEHOLDER;
+        assert_eq!(
+            DriveSpace::known(made_up.total_bytes, made_up.free_bytes),
+            None
+        );
+        assert!(DriveSpace::known(made_up.total_bytes, 1).is_some());
+        // More free than there is would be a server's mistake: the bar shows it empty.
+        assert_eq!(space(10, 20).free, 10);
+    }
+
+    #[test]
+    fn the_bar_goes_amber_under_15_percent_free_and_red_under_5() {
+        assert_eq!(space(100, 100).level(), SpaceLevel::Fine);
+        assert_eq!(space(100, 15).level(), SpaceLevel::Fine);
+        assert_eq!(space(100, 14).level(), SpaceLevel::Low);
+        assert_eq!(space(100, 5).level(), SpaceLevel::Low);
+        assert_eq!(space(100, 4).level(), SpaceLevel::Critical);
+        assert_eq!(space(100, 0).level(), SpaceLevel::Critical);
+        assert!((space(100, 30).used() - 0.7).abs() < 1e-9);
+    }
+
+    #[test]
+    fn only_mounted_drives_are_measured() {
+        let (a, b, c) = (profile("a"), profile("b"), profile("c"));
+        let (a_id, b_id) = (a.id, b.id);
+        let mut state = state_with(vec![a, b, c]);
+        state.apply(&mounted(a_id, 'M'));
+        state.apply(&reconnecting(b_id, 'R'));
+        assert_eq!(state.drives_to_measure(), [(a_id, letter('M'))]);
+    }
+
+    #[test]
+    fn a_reading_shows_while_mounted_dims_while_reconnecting_and_goes_with_the_drive() {
+        let saved = profile("a");
+        let id = saved.id;
+        let mut state = state_with(vec![saved]);
+        // Not on a drive: nothing to keep.
+        assert!(!state.set_space(id, letter('M'), Some(space(100, 30))));
+        assert_eq!(row(&state, id).space, None);
+
+        state.apply(&mounted(id, 'M'));
+        // Read on a letter it is no longer on: too late.
+        assert!(!state.set_space(id, letter('N'), Some(space(100, 30))));
+        assert!(state.set_space(id, letter('M'), Some(space(100, 30))));
+        assert!(!state.set_space(id, letter('M'), Some(space(100, 30))));
+        let shown = row(&state, id);
+        assert_eq!(shown.space, Some(space(100, 30)));
+        assert!(!shown.space_is_stale);
+
+        state.apply(&reconnecting(id, 'M'));
+        let shown = row(&state, id);
+        assert_eq!(shown.space, Some(space(100, 30)));
+        assert!(shown.space_is_stale);
+
+        state.apply(&mounted(id, 'M'));
+        // Windows could not say this time.
+        assert!(state.set_space(id, letter('M'), None));
+        assert_eq!(row(&state, id).space, None);
+
+        state.set_space(id, letter('M'), Some(space(100, 30)));
+        state.apply(&in_state(id, MountState::Disconnected));
+        assert_eq!(row(&state, id).space, None);
+        state.apply(&mounted(id, 'M'));
+        assert_eq!(row(&state, id).space, None, "a new mount is read again");
     }
 }

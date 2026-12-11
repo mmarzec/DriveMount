@@ -11,7 +11,8 @@
 //! `--showcase` swaps the edge cases for a tidy set of connections, as in the README's screenshot.
 //! The list shows two made-up drives mapped outside DriveMount (FR-SMB-09), or with `--real-drives`
 //! the ones this PC really has, read every 5 s as the app does. Unmounting the SMB profile pretends
-//! that files are open on it, to show FR-SMB-04's question.
+//! that files are open on it, to show FR-SMB-04's question. Mounted drives show made-up free space:
+//! plenty on most, little on W: and N:, and none known on V:, as from an SFTP server that cannot say.
 //!
 //! Set `SLINT_SCALE_FACTOR=1.5` to see it at 150% without changing the display's settings. Esc and the
 //! close button end it, as there is no tray yet. Its size and place are kept in a file in the temp
@@ -38,7 +39,7 @@ mod preview {
     use drivemount_core::manager::{MountDetail, MountEvent, MountState};
     use drivemount_smb::{DriveStatus, OtherDrive};
     use drivemount_vfs::{ConnectError, DriveLetter, MountError};
-    use drivemount_win::drives::is_letter_free;
+    use drivemount_win::drives::{Space, is_letter_free};
     use drivemount_win::shell::pick_file;
     use slint::Timer;
     use uuid::Uuid;
@@ -281,6 +282,19 @@ drive_letter = "M"
         )
     }
 
+    /// What a made-up drive has left: little on W: and N:, and nothing known on V:.
+    fn made_up_space(letter: DriveLetter) -> Option<Space> {
+        const GB: u64 = 1 << 30;
+        let (total, free) = match letter.as_char() {
+            'W' => (80 * GB, 3_328_599_654),
+            'N' => (2048 * GB, 210 * GB),
+            'M' => (4096 * GB, 1229 * GB),
+            'V' => return None,
+            _ => (512 * GB, 187 * GB),
+        };
+        Some(Space { total, free })
+    }
+
     /// Pretends to be the manager: mounting takes a moment, and one profile always fails.
     fn handle(ui: &Rc<MainUi>, config: &Rc<std::cell::RefCell<Config>>, command: UiCommand) {
         eprintln!("{command:?}");
@@ -444,6 +458,18 @@ drive_letter = "M"
         } else if !has("--showcase") {
             ui.set_other_drives(made_up_drives);
         }
+        // Answered a moment later, as Windows would.
+        let for_space = Rc::downgrade(&ui);
+        ui.set_space_reader(move |drives| {
+            let ui = for_space.clone();
+            Timer::single_shot(Duration::from_millis(200), move || {
+                if let Some(ui) = ui.upgrade() {
+                    for (id, letter) in drives {
+                        ui.set_space(id, letter, made_up_space(letter));
+                    }
+                }
+            });
+        });
         ui.show()?;
         slint::run_event_loop_until_quit()?;
         Ok(())

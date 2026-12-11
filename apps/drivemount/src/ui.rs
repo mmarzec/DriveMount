@@ -35,6 +35,7 @@ use drivemount_core::manager::{MountEvent, MountState, ProfileChangeError};
 use drivemount_core::profile::Profile;
 use drivemount_smb::{DriveStatus, OtherDrive};
 use drivemount_vfs::{ConnectError, DriveLetter, HostKeyDecision, MountError, Secret, SecretSlot};
+use drivemount_win::drives::Space;
 use drivemount_win::toast::{Toast, Toasts};
 use drivemount_win::tray::{Tray, TrayContent, TrayEvent};
 use drivemount_win::winfsp::WinFspStatus;
@@ -47,7 +48,8 @@ use uuid::Uuid;
 use self::dialog::{Dialog, Room};
 use self::errors::{read_only_text, setting_problems_text, shown_error_among};
 use self::list::{
-    Body, ExternalDrive, ExternalStatus, Item, Key, Line, ListState, Primary, ProfileItem,
+    Body, DriveSpace, ExternalDrive, ExternalStatus, Item, Key, Line, ListState, Primary,
+    ProfileItem, SpaceLevel, size_text,
 };
 use self::notices::Notice;
 use self::page::{Details, Login};
@@ -71,7 +73,8 @@ mod generated {
 }
 
 use self::generated::{
-    EntryKind, ListEntry, LoginKind, PageView, PrimaryAction, RowStatus, ThemeChoice,
+    EntryKind, ListEntry, LoginKind, PageView, PrimaryAction, RowStatus, SpaceLevel as BarLevel,
+    ThemeChoice,
 };
 pub use self::generated::{KeyFileBox, MainWindow, SettingsForm, Texts};
 
@@ -297,7 +300,18 @@ struct Inner {
     other_drives: RefCell<Option<OtherDrives>>,
     /// Lists them again every 5 s while the window is shown (spec §5.9).
     other_drives_timer: Timer,
+    /// Asks for the room left on mounted drives, to be answered with [`MainUi::set_space`]. `None`
+    /// until the app gives one.
+    space_reader: RefCell<Option<SpaceReader>>,
+    /// Asks again every [`SPACE_EVERY`] while the window is shown.
+    space_timer: Timer,
 }
+
+/// What reads the room left on drives, off the UI thread, in the app.
+type SpaceReader = Box<dyn Fn(Vec<(Uuid, DriveLetter)>)>;
+
+/// How often the room left on mounted drives is read while the window is shown.
+const SPACE_EVERY: Duration = Duration::from_secs(30);
 
 /// What lists the other network drives: `drivemount_smb::other_drives` with the letters the manager
 /// holds, in the app.
@@ -364,6 +378,8 @@ impl MainUi {
             me: me.clone(),
             other_drives: RefCell::new(None),
             other_drives_timer: Timer::default(),
+            space_reader: RefCell::new(None),
+            space_timer: Timer::default(),
             window: window.as_weak(),
             commands: Box::new(commands),
             entries,
@@ -400,7 +416,7 @@ impl MainUi {
     pub fn show(&self) -> Result<(), PlatformError> {
         self.inner.restore_placement();
         self.window.show()?;
-        self.inner.watch_other_drives();
+        self.inner.watch_windows_drives();
         Ok(())
     }
 
@@ -448,6 +464,24 @@ impl MainUi {
         self.inner.watch_other_drives();
     }
 
+    /// What reads the room left on mounted drives. It is called on the UI thread with each mounted
+    /// profile and its letter, now and then while the window is shown, and must not block: it
+    /// answers each later with [`set_space`](Self::set_space).
+    pub fn set_space_reader(&self, reader: impl Fn(Vec<(Uuid, DriveLetter)>) + 'static) {
+        *self.inner.space_reader.borrow_mut() = Some(Box::new(reader));
+        self.inner.watch_space();
+    }
+
+    /// What Windows said of the room left on a profile's drive, read on `letter`, or `None` if it
+    /// could not say. A reading from a letter the profile has left since is dropped.
+    pub fn set_space(&self, id: Uuid, letter: DriveLetter, space: Option<Space>) {
+        let space = space.and_then(|space| DriveSpace::known(space.total, space.free));
+        let changed = self.inner.list.borrow_mut().set_space(id, letter, space);
+        if changed {
+            self.inner.refresh();
+        }
+    }
+
     /// A profile's new state. A changed host key brings up its dialog (spec §7.4.3).
     /// A failure or a moved letter is a toast, if they are on (FR-NOT-01, FR-NOT-03).
     pub fn apply_event(&self, event: &MountEvent) {
@@ -473,6 +507,13 @@ impl MainUi {
             )
         {
             self.inner.poll_other_drives();
+        }
+        // A drive that has just come up is read at once, not at the next round.
+        if before != event.state
+            && event.state == MountState::Mounted
+            && let Some(detail) = event.detail
+        {
+            self.inner.read_space(vec![(event.id, detail.letter)]);
         }
         let refused = before == MountState::Unmounting
             && matches!(event.state, MountState::Mounted | MountState::Reconnecting);
@@ -910,6 +951,51 @@ impl Inner {
                     inner.other_drives_timer.stop();
                 }
             });
+    }
+
+    /// What showing the window starts: the other network drives, and the room left on mounted ones.
+    fn watch_windows_drives(&self) {
+        self.watch_other_drives();
+        self.watch_space();
+    }
+
+    /// Reads the room left on mounted drives now, and every [`SPACE_EVERY`] while the window is shown.
+    fn watch_space(&self) {
+        if self.space_reader.borrow().is_none() {
+            return;
+        }
+        self.poll_space();
+        if self.space_timer.running() {
+            return;
+        }
+        let me = self.me.clone();
+        self.space_timer
+            .start(TimerMode::Repeated, SPACE_EVERY, move || {
+                let Some(inner) = me.upgrade() else {
+                    return;
+                };
+                if inner.is_shown() {
+                    inner.poll_space();
+                } else {
+                    // Nothing wakes up while it is hidden; showing it starts this again.
+                    inner.space_timer.stop();
+                }
+            });
+    }
+
+    /// Asks for the room left on every mounted drive. Nothing while the window is hidden.
+    fn poll_space(&self) {
+        let drives = self.list.borrow().drives_to_measure();
+        self.read_space(drives);
+    }
+
+    fn read_space(&self, drives: Vec<(Uuid, DriveLetter)>) {
+        if drives.is_empty() || !self.is_shown() {
+            return;
+        }
+        if let Some(reader) = self.space_reader.borrow().as_ref() {
+            reader(drives);
+        }
     }
 
     fn is_shown(&self) -> bool {
@@ -1506,6 +1592,24 @@ fn list_entry(
                     Primary::Retry => PrimaryAction::Retry,
                 },
                 primary_enabled: row.primary_enabled,
+                has_space: row.space.is_some(),
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "a share from 0 to 1, for a bar"
+                )]
+                space_used: row.space.map_or(0.0, |space| space.used() as f32),
+                space_text: row.space.map_or_else(SharedString::new, |space| {
+                    texts.invoke_space_free(
+                        size_text(space.free).into(),
+                        size_text(space.total).into(),
+                    )
+                }),
+                space_level: match row.space.map(DriveSpace::level) {
+                    None | Some(SpaceLevel::Fine) => BarLevel::Fine,
+                    Some(SpaceLevel::Low) => BarLevel::Low,
+                    Some(SpaceLevel::Critical) => BarLevel::Critical,
+                },
+                space_is_stale: row.space_is_stale,
                 can_open: row.can_open,
                 can_edit: true,
                 can_delete: row.can_delete,
@@ -1568,6 +1672,11 @@ fn page_view(texts: &Texts<'_>, list: &ListState, item: &Item) -> PageView {
         can_open: entry.can_open,
         can_edit: entry.can_edit,
         can_delete: entry.can_delete,
+        has_space: entry.has_space,
+        space_used: entry.space_used,
+        space_text: entry.space_text,
+        space_level: entry.space_level,
+        space_is_stale: entry.space_is_stale,
         ..PageView::default()
     };
     match &item.body {

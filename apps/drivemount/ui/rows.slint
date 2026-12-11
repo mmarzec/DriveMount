@@ -10,6 +10,8 @@ import { Theme, Icons, Icon, AppButton } from "theme.slint";
 export enum EntryKind { profile, unreadable, external }
 export enum RowStatus { disconnected, connecting, mounted, reconnecting, unmounting, error }
 export enum PrimaryAction { none, mount, cancel, unmount, retry }
+// How full a drive is: amber under 15% free, red under 5%.
+export enum SpaceLevel { fine, low, critical }
 
 export struct ListEntry {
     kind: EntryKind,
@@ -26,6 +28,13 @@ export struct ListEntry {
     line-is-problem: bool,
     primary: PrimaryAction,
     primary-enabled: bool,
+    // The room left on a mounted drive, when Windows could say: the share in use, from 0 to 1, and
+    // as "1.2 TB free of 4 TB". Read before the drive was lost or began to go, it is dimmed.
+    has-space: bool,
+    space-used: float,
+    space-text: string,
+    space-level: SpaceLevel,
+    space-is-stale: bool,
     can-open: bool,
     can-edit: bool,
     can-delete: bool,
@@ -86,6 +95,40 @@ export component StatusIcon {
     }
 }
 
+export global SpaceColours {
+    public pure function bar(level: SpaceLevel) -> color {
+        return level == SpaceLevel.critical ? Theme.red
+            : level == SpaceLevel.low ? Theme.amber
+            : Theme.accent;
+    }
+    public pure function text(level: SpaceLevel) -> color {
+        return level == SpaceLevel.critical ? Theme.red
+            : level == SpaceLevel.low ? Theme.amber
+            : Theme.text-muted;
+    }
+}
+
+// A drive's free-space bar: how much of it is in use. Its text says the same to a screen reader.
+export component SpaceBar {
+    in property <float> used;
+    in property <SpaceLevel> level;
+
+    height: 4px;
+    accessible-role: none;
+
+    Rectangle {
+        border-radius: 2px;
+        background: Theme.selected;
+    }
+
+    Rectangle {
+        x: 0;
+        width: parent.width * root.used;
+        border-radius: 2px;
+        background: SpaceColours.bar(root.level);
+    }
+}
+
 export component ProfileRow {
     in property <ListEntry> entry;
     in property <bool> selected;
@@ -110,6 +153,7 @@ export component ProfileRow {
     accessible-label: entry.name + (entry.protocol != "" ? ", " + entry.protocol : "") + ", " + status-text
         + (entry.address != "" ? ", " + entry.address : "")
         + (entry.letter != "" ? ", " + entry.letter : "")
+        + (entry.has-space ? ", " + entry.space-text : "")
         + (entry.line != "" ? ", " + entry.line : "");
     accessible-item-selectable: true;
     accessible-item-selected: selected;
@@ -153,14 +197,41 @@ export component ProfileRow {
             }
         }
 
-        Text {
-            text: root.entry.name;
+        // The name, and under it a mounted drive's free-space bar, with the room left at its end.
+        VerticalLayout {
             preferred-width: 0;
             horizontal-stretch: 1;
-            overflow: elide;
-            vertical-alignment: center;
-            color: root.external ? Theme.text-muted : Theme.text;
-            accessible-role: none;
+            alignment: center;
+            spacing: 5px;
+
+            HorizontalLayout {
+                spacing: 8px;
+
+                Text {
+                    text: root.entry.name;
+                    preferred-width: 0;
+                    horizontal-stretch: 1;
+                    overflow: elide;
+                    vertical-alignment: center;
+                    color: root.external ? Theme.text-muted : Theme.text;
+                    accessible-role: none;
+                }
+
+                if root.entry.has-space: Text {
+                    text: root.entry.space-text;
+                    font-size: 12px;
+                    vertical-alignment: center;
+                    color: SpaceColours.text(root.entry.space-level);
+                    opacity: root.entry.space-is-stale ? 0.5 : 1;
+                    accessible-role: none;
+                }
+            }
+
+            if root.entry.has-space: SpaceBar {
+                used: root.entry.space-used;
+                level: root.entry.space-level;
+                opacity: root.entry.space-is-stale ? 0.5 : 1;
+            }
         }
 
         // The protocol, as a tag after the name.

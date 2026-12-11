@@ -213,6 +213,8 @@ Each row shows the connection's state, its name, one button and its drive letter
 | Reconnecting | amber loader | **Unmount** |
 | Failed | red circle with "!" | **Retry** |
 
+A mounted drive also shows how full it is: a bar under its name, and the room left at its end, such as *1.2 TB free of 4 TB*. The bar turns amber when less than 15% is free and red below 5%. It is read when the drive mounts and every 30 seconds while the window is open. While a drive reconnects, its last reading stays, dimmed. A drive whose server does not report its size, as some SSH servers do not, has no bar.
+
 You can also press Enter on the selected row, or use the tray menu. **Mount all** and **Unmount all** on the toolbar act on every connection. The status bar at the bottom counts what is mounted, connecting, reconnecting and failed.
 
 The drive appears in Explorer under *Network locations*, named after the connection. **Open in Explorer** (on its page, Ctrl+Enter, or the right-click menu) opens it while it is mounted.

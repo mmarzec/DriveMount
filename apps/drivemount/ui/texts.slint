@@ -142,6 +142,10 @@ export global Texts {
     public pure function count-failed(count: int) -> string {
         return @tr("{} failed", count);
     }
+    // The room left on a mounted drive, as "1.2 TB free of 4 TB".
+    public pure function space-free(free: string, total: string) -> string {
+        return @tr("{} free of {}", free, total);
+    }
     public pure function nothing-mounted() -> string {
         return @tr("Nothing mounted");
     }

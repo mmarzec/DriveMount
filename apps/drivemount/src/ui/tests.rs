@@ -207,10 +207,70 @@ fn a_row_fills_the_list_and_lines_up_with_the_others() {
     assert!(first.size().width > 600.0, "{:?}", first.size());
     assert_eq!(first.absolute_position().x, second.absolute_position().x);
     assert_eq!(first.size().width, second.size().width);
-    assert_eq!(first.size().height, 44.0);
+    assert_eq!(first.size().height, 54.0);
     assert_eq!(
         second.absolute_position().y - first.absolute_position().y,
-        44.0
+        54.0
+    );
+}
+
+/// A mounted drive is measured as it comes up and on each round while the window is shown, and its
+/// row says what is left, coloured by how full it is.
+#[test]
+fn a_mounted_row_shows_the_room_left_on_its_drive() {
+    use drivemount_win::drives::Space;
+
+    let saved = profile("A");
+    let id = saved.id;
+    let fixture = Fixture::new(vec![saved]);
+    let asked = Rc::new(RefCell::new(Vec::new()));
+    let recorder = Rc::clone(&asked);
+    fixture
+        .ui
+        .set_space_reader(move |drives| recorder.borrow_mut().push(drives));
+    assert!(
+        asked.borrow().is_empty(),
+        "nothing mounted, nothing to read"
+    );
+
+    fixture.set_state(id, MountState::Mounted, Some('M'));
+    assert_eq!(
+        asked.borrow_mut().drain(..).collect::<Vec<_>>(),
+        [vec![(id, letter('M'))]]
+    );
+    assert!(!fixture.entry(0).has_space);
+
+    let space = |total: u64, free: u64| Some(Space { total, free });
+    fixture
+        .ui
+        .set_space(id, letter('M'), space(4 << 40, 1229 << 30));
+    let entry = fixture.entry(0);
+    assert!(entry.has_space);
+    assert_eq!(entry.space_text, "1.2 TB free of 4 TB");
+    assert!((entry.space_used - 0.7).abs() < 0.01);
+    assert_eq!(entry.space_level, super::BarLevel::Fine);
+    assert!(
+        fixture
+            .row("A")
+            .accessible_label()
+            .unwrap()
+            .contains(", 1.2 TB free of 4 TB")
+    );
+
+    fixture
+        .ui
+        .set_space(id, letter('M'), space(100 << 30, 3 << 30));
+    assert_eq!(fixture.entry(0).space_level, super::BarLevel::Critical);
+
+    fixture.set_state(id, MountState::Reconnecting, Some('M'));
+    assert!(fixture.entry(0).has_space);
+    assert!(fixture.entry(0).space_is_stale);
+
+    fixture.set_state(id, MountState::Disconnected, None);
+    assert!(!fixture.entry(0).has_space);
+    assert!(
+        asked.borrow().is_empty(),
+        "only a drive coming up is read at once"
     );
 }
 
