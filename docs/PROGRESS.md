@@ -2,6 +2,15 @@
 
 Notes for the next session: decisions, open issues and anything half-done. Newest first.
 
+## 2026-12-11: RAM disk plan (M5, M6)
+
+**Status: planned, nothing built. Not committed.** [RAMDISK_PLAN.md](RAMDISK_PLAN.md) adds RAM disks with three persistence modes: none and save-on-unmount (with an optional timer) in M5, continuous in M6.
+
+- **Owner's decisions (OD-6 to OD-12):** work starts now, before v1.0.0; M5 ships as 0.4.0 and M6 in a later 0.4.x, unsigned. RAM disks mount as a local disk, not a network drive. The image folder can be chosen per disk, with a default. A mode 2 save may hold shutdown up, and creating a RAM disk warns what its mode can lose. Size warning above 50% of physical RAM, hard limit at 80%. Continuous mode: 1 s delay and 256 MiB unsaved, under *Advanced*. A corrupt image refuses the mount and offers *Mount empty*.
+- **Open:** whether an unelevated process can mount a local disk (if not, OD-7 goes back to the owner), and whether the RAM disk's memory can be kept out of the page file. Both are M5-01.
+- **Spec not changed yet:** §1.2 lists what may not be added without changing it, so M5-02 updates it (and v1.0.0's scope) before code lands.
+- **Next:** M5-01 spike. Its paging test fills most of the PC's memory for a few minutes, so ask the owner before running it.
+
 ## 2026-11-18: v0.3.0 unsigned pre-release
 
 **Status: workspace bumped to 0.3.0 (`Cargo.toml` and the workspace's own entries in `Cargo.lock`), committed and tagged `v0.3.0`; the release workflow drafts an unsigned pre-release for the owner to check and publish.** Adds NFS (M4) and the version resource in `drivemount.exe` since 0.2.0. `cargo check --workspace` passes; the full test suite, the installer and the signed build were not re-run for this tag.
