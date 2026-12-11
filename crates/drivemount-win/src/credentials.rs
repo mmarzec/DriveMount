@@ -11,6 +11,7 @@
 use std::io;
 use std::ptr;
 use std::slice;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 pub use drivemount_vfs::SecretSlot;
 use drivemount_vfs::{Secret, SecretStore};
@@ -61,6 +62,19 @@ const fn slot_name(slot: SecretSlot) -> &'static str {
 /// How every entry's name starts.
 const PREFIX: &str = "DriveMount:";
 
+/// Held around every Credential Manager call. Calls from several threads of one process at once
+/// lose updates: a write or delete that returned success can be undone by another thread's call,
+/// so a secret just stored reads as missing or a deleted one comes back.
+static CREDENTIAL_MANAGER: Mutex<()> = Mutex::new(());
+
+/// Takes [`CREDENTIAL_MANAGER`]. A panic while it was held leaves nothing half-done in this
+/// process, so a poisoned lock is taken all the same.
+fn credential_manager() -> MutexGuard<'static, ()> {
+    CREDENTIAL_MANAGER
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+}
+
 /// The entry's name in Credential Manager: `DriveMount:<uuid>:<slot>`.
 #[must_use]
 pub fn target(profile: Uuid, slot: SecretSlot) -> String {
@@ -91,6 +105,7 @@ pub fn load(profile: Uuid, slot: SecretSlot) -> io::Result<Option<Secret<String>
 /// The error from Windows.
 pub fn delete(profile: Uuid, slot: SecretSlot) -> io::Result<bool> {
     let name = wide(target(profile, slot));
+    let _lock = credential_manager();
     // SAFETY: `name` is nul-terminated and outlives the call.
     match unsafe { CredDeleteW(PCWSTR(name.as_ptr()), CRED_TYPE_GENERIC, None) } {
         Ok(()) => Ok(true),
@@ -127,6 +142,7 @@ fn delete_starting_with(prefix: &str) -> io::Result<usize> {
     let mut deleted = 0;
     let mut result = Ok(());
     for name in names_starting_with(prefix)? {
+        let _lock = credential_manager();
         // SAFETY: `name` is nul-terminated and outlives the call.
         match unsafe { CredDeleteW(PCWSTR(name.as_ptr()), CRED_TYPE_GENERIC, None) } {
             Ok(()) => deleted += 1,
@@ -143,6 +159,7 @@ fn names_starting_with(prefix: &str) -> io::Result<Vec<Vec<u16>>> {
     let filter = wide(format!("{prefix}*"));
     let mut count = 0;
     let mut list = ptr::null_mut();
+    let _lock = credential_manager();
     // SAFETY: `filter` is nul-terminated and outlives the call, and both outputs can be written to.
     let listed =
         unsafe { CredEnumerateW(PCWSTR(filter.as_ptr()), None, &raw mut count, &raw mut list) };
@@ -196,6 +213,7 @@ fn write(target: &str, value: &Secret<String>) -> io::Result<()> {
         Persist: CRED_PERSIST_LOCAL_MACHINE,
         ..CREDENTIALW::default()
     };
+    let _lock = credential_manager();
     // SAFETY: the name and blob the struct points to outlive the call, and the size is the blob's.
     unsafe { CredWriteW(&raw const credential, 0) }.map_err(|error| os_error(&error))
 }
@@ -203,6 +221,7 @@ fn write(target: &str, value: &Secret<String>) -> io::Result<()> {
 fn read(target: &str) -> io::Result<Option<Secret<String>>> {
     let name = wide(target);
     let mut raw = ptr::null_mut();
+    let _lock = credential_manager();
     // SAFETY: `name` is nul-terminated and outlives the call, and `raw` can be written to.
     let result = unsafe { CredReadW(PCWSTR(name.as_ptr()), CRED_TYPE_GENERIC, None, &raw mut raw) };
     match result {
@@ -303,6 +322,7 @@ mod tests {
     fn raw_entry(target: &str) -> (CRED_TYPE, CRED_PERSIST, String, Vec<u8>) {
         let name = wide(target);
         let mut raw = ptr::null_mut();
+        let _lock = credential_manager();
         // SAFETY: as in `read`.
         unsafe { CredReadW(PCWSTR(name.as_ptr()), CRED_TYPE_GENERIC, None, &raw mut raw) }.unwrap();
         let mut entry = ReadCredential(raw);
@@ -560,8 +580,10 @@ mod tests {
             Persist: CRED_PERSIST_LOCAL_MACHINE,
             ..CREDENTIALW::default()
         };
+        let lock = credential_manager();
         // SAFETY: as in `write`.
         unsafe { CredWriteW(&raw const credential, 0) }.unwrap();
+        drop(lock);
 
         let error = load(profile.0, SecretSlot::Password).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
