@@ -75,7 +75,7 @@ i-slint-backend-testing = "=1.18.1"
 i-slint-core = "=1.18.1"
 
 # Config and data
-serde = { version = "=1.0.229", features = ["derive"] }
+serde = { version = "=1.0.230", features = ["derive"] }
 tempfile = "=3.27.0"
 toml = "=1.2.0"
 uuid = { version = "=1.29.0", features = ["v4", "serde"] }
