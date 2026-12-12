@@ -3,8 +3,8 @@
 | | |
 |---|---|
 | Document | Software specification |
-| Status | Draft 2 (licence decided: GPLv3) |
-| Date | 2026-11-03 |
+| Status | Draft 3: RAM disks added (M5-02), awaiting the owner's approval (H-14) |
+| Date | 2026-12-12 (Draft 2, licence decided: 2026-11-03) |
 | Product | DriveMount (working title), executable `drivemount.exe` |
 | Companion | [ANALYSIS.md](ANALYSIS.md): reference program, problems, technology rationale |
 
@@ -16,7 +16,7 @@
 
 ### 1.1 Purpose
 
-DriveMount is a Windows desktop application that mounts remote disks as **drive letters**:
+DriveMount is a Windows desktop application that mounts remote disks, and from M5 RAM disks, as **drive letters**:
 - it keeps a list of connections;
 - it mounts or unmounts each one with a single click;
 - it restores mounts at start-up and after network drops;
@@ -31,8 +31,10 @@ It replaces tools such as NEO SSH-Win Manager with a native Rust program. That p
 | **v1 scope** (milestones M0–M2) | SSH/SFTP connections mounted as drive letters; tray; auto-mount; auto-reconnect; Windows Credential Manager; host-key verification; settings; MSI installer |
 | **M3** | SMB 2/3 connections (Windows' own SMB client) |
 | **M4** | NFSv3 connections (built-in userspace client) |
+| **M5** | RAM disks (FR-RAM): drives whose files live in DriveMount's memory, with persistence *None* or *Save on unmount* (optionally every N minutes) |
+| **M6** | RAM disks with *Continuous* persistence (every change written within a set delay) |
 
-"v1" in this document names the SSH scope above, not a version number. Releases (owner, 2026-11-16): none at the end of M2; **0.2.0** at the end of M3 (SSH and SMB), the first published build, **unsigned**; **1.0.0** at the end of M4 (SSH, SMB and NFS), the first **signed** release.
+"v1" in this document names the SSH scope above, not a version number. Releases (owner, 2026-11-16, and OD-6 on 2026-12-11): none at the end of M2; **0.2.0** at the end of M3 (SSH and SMB), the first published build, **unsigned**; **0.3.0** at the end of M4 (adds NFS), unsigned; **0.4.0** at the end of M5 and a later **0.4.x** at the end of M6, unsigned pre-releases; **1.0.0**, the first **signed** release, once signing is set up (H-10), with everything above. RAM disks are part of 1.0.0's scope.
 
 **Explicitly excluded** (not to be added without changing this document):
 - SSH terminal, file browser, server system info, CLI;
@@ -47,7 +49,10 @@ It replaces tools such as NEO SSH-Win Manager with a native Rust program. That p
 |---|---|
 | Profile | A saved connection: protocol, server, credentials reference, remote path, drive letter, options |
 | Mount | A live connection exposed as a drive letter |
-| Backend | Code that implements one protocol (SFTP, SMB, NFS) |
+| Backend | Code that implements one protocol (SFTP, SMB, NFS) or the RAM disk |
+| RAM disk | A drive whose files are held in DriveMount's memory (M5). Its profile has a size and a persistence mode instead of a server |
+| Persistence mode | What a RAM disk keeps when it is unmounted: *None*, *Save on unmount* (mode 2) or *Continuous* (mode 3b, M6). [ADR-0006](adr/0006-ram-disk-persistence.md) |
+| Image | The file a RAM disk is saved to and loaded from, `<id>.dmram` in its image folder (§6.5) |
 | WinFsp | Windows File System Proxy, a user-mode file system framework (https://winfsp.dev) |
 | Known hosts | `%USERPROFILE%\.ssh\known_hosts`, the OpenSSH file of trusted server keys |
 | TOFU | Trust on first use: the user confirms a new server key once |
@@ -58,7 +63,7 @@ It replaces tools such as NEO SSH-Win Manager with a native Rust program. That p
 | ID | Requirement |
 |---|---|
 | PLAT-01 | Must run on Windows 10 22H2 (all editions, including Home) and Windows 11 23H2 or later, x64. ARM64 may follow later. |
-| PLAT-02 | Must require **WinFsp 2.1 or later**. It is not needed for SMB profiles (M3). |
+| PLAT-02 | Must require **WinFsp 2.1 or later**. It is not needed for SMB profiles (M3). RAM disks need it (M5). |
 | PLAT-03 | Must run as a normal, **unelevated** user process. It must never ask for elevation, except in the installer. |
 | PLAT-04 | Must support display scaling from 100% to 200% and per-monitor DPI. |
 
@@ -76,9 +81,9 @@ It replaces tools such as NEO SSH-Win Manager with a native Rust program. That p
 
 ### 2.2 Design principles
 
-- **One job.** Manage and mount remote disks. Everything else is out of scope (§1.2).
-- **Event-driven.** No polling loops. State changes come from the connection, the file system or Windows notifications.
-- **Nothing left behind.** Mounts are hosted inside the app process. If the process exits, the mounts go with it, so ghost drives are impossible.
+- **One job.** Manage and mount remote disks, and RAM disks (M5). Everything else is out of scope (§1.2).
+- **Event-driven.** No polling loops. State changes come from the connection, the file system or Windows notifications. A RAM disk's save timer (FR-RAM-05) is the user's own choice.
+- **Nothing left behind.** Mounts are hosted inside the app process. If the process exits, the mounts go with it, so ghost drives are impossible. A RAM disk's image (§6.5) stays on purpose: it is the user's data.
 - **Secrets stay with Windows.** Secrets go to Windows Credential Manager. They are never written to config files or logs, and never passed on command lines.
 - **Protocols are plug-ins.** A new protocol adds a backend crate, a profile variant and form fields. Nothing else changes.
 
@@ -97,9 +102,9 @@ Each requirement has an ID, a priority (M = must, S = should, May) and an accept
 | FR-PROF-03 | M | Profile names are unique, compared case-insensitively. | Saving a second "Production" or "production" shows an inline error. |
 | FR-PROF-04 | M | All fields are validated before save (rules in §7.3). Invalid fields are marked inline and Save is disabled. | Each rule in §7.3 has a unit test. |
 | FR-PROF-05 | M | Pasting `user@host:port/path` or `sftp://user@host:port/path` into the Host field splits it into the matching fields. | Pasting `deploy@10.0.4.21:2222/var/www` fills user, host, port and path. |
-| FR-PROF-06 | M | **Test connection** connects, authenticates and checks that the remote path exists and is a directory, without mounting. It reports the result in the dialog: OK with round-trip time, or the error from §7.8. | Wrong password → "Authentication failed"; missing path → "Remote path not found". |
-| FR-PROF-07 | M | Deleting a profile also deletes its Credential Manager entries. A mounted profile is unmounted first, after confirmation. | After delete, no `DriveMount:<uuid>:*` credentials remain. |
-| FR-PROF-08 | M | While a profile is mounted, connection fields are read-only, with the hint "Unmount to change". These fields are protocol, host, port, user, authentication, remote path, drive letter, jump host and read-only. Name and the start/reconnect flags stay editable. The same goes for a mount in progress. Cache and keep-alive are locked too, as a drive takes them when it starts. | Editing the host of a mounted profile is impossible; renaming is possible. |
+| FR-PROF-06 | M | **Test connection** connects, authenticates and checks that the remote path exists and is a directory, without mounting. It reports the result in the dialog: OK with round-trip time, or the error from §7.8. A RAM disk has no *Test connection*. | Wrong password → "Authentication failed"; missing path → "Remote path not found". |
+| FR-PROF-07 | M | Deleting a profile also deletes its Credential Manager entries, and a RAM disk's image files (§6.5). A mounted profile is unmounted first, after confirmation. | After delete, no `DriveMount:<uuid>:*` credentials and no `<uuid>.dmram*` files remain. |
+| FR-PROF-08 | M | While a profile is mounted, connection fields are read-only, with the hint "Unmount to change". These fields are protocol, host, port, user, authentication, remote path, drive letter, jump host and read-only; for a RAM disk, size, persistence, the image folder and *Show as network drive* (FR-RAM-11). Name and the start/reconnect flags stay editable. The same goes for a mount in progress. Cache and keep-alive are locked too, as a drive takes them when it starts. | Editing the host of a mounted profile is impossible; renaming is possible. |
 
 ### 3.2 SSH/SFTP backend (FR-SSH), v1
 
@@ -129,18 +134,18 @@ Each requirement has an ID, a priority (M = must, S = should, May) and an accept
 | FR-MNT-02 | M | Each mount gets its drive letter: the profile's letter, or *Auto*, which picks the highest free letter from Z downwards. | *Auto* with Z: free → Z:. |
 | FR-MNT-03 | M | **Free letter** means not present in `GetLogicalDrives()` *and* not a remembered network connection (`WNetGetConnectionW` ≠ `ERROR_NOT_CONNECTED`). A, B and C are never used. | A disconnected persistent `net use Y:` mapping makes Y: count as taken. |
 | FR-MNT-04 | M | **Letter taken** at mount time: behaviour depends on the `letter_conflict` setting. *auto* (default) mounts on the next free letter, shows "Y: (Z: was in use)" in the row and sends a notification. *fail* stops with E-LETTER-TAKEN. | Both behaviours are covered by tests. |
-| FR-MNT-05 | M | Mounts appear as **network drives**: WinFsp volume prefix `\drivemount\<profile-slug>`, shown in Explorer under *Network locations*. The volume label is the profile name, truncated to 32 characters. Explorer names network drives after the UNC path ("slug (\\drivemount)"), not the volume label, so the profile name is also written to `_LabelFromReg` under `HKCU\…\Explorer\MountPoints2\##drivemount#<slug>` before Explorer hears of the drive, and removed on unmount (§5.8). | Explorer shows "Production (Z:)" with a network-drive icon. |
+| FR-MNT-05 | M | Mounts appear as **network drives** (RAM disks as local disks by default, FR-RAM-09): WinFsp volume prefix `\drivemount\<profile-slug>`, shown in Explorer under *Network locations*. The volume label is the profile name, truncated to 32 characters. Explorer names network drives after the UNC path ("slug (\\drivemount)"), not the volume label, so the profile name is also written to `_LabelFromReg` under `HKCU\…\Explorer\MountPoints2\##drivemount#<slug>` before Explorer hears of the drive, and removed on unmount (§5.8). | Explorer shows "Production (Z:)" with a network-drive icon. |
 | FR-MNT-06 | M | An already-running Explorer is told about drive changes at once. A WinFsp letter stays invisible to a running Explorer, and `SHChangeNotify` alone does not help. So `WM_DEVICECHANGE` goes to Explorer's desktop window alone, limited to 500 ms, alongside `SHChangeNotify(SHCNE_DRIVEADD / SHCNE_DRIVEREMOVED)` (§5.8). Broadcasts of `WM_DEVICECHANGE` are forbidden, because they hang on unresponsive windows. | An open Explorer window shows the drive within 1 s and hides it in about 1.2 s, without restarting Explorer. The owner accepted the time for hiding on 2026-11-05. |
-| FR-MNT-07 | M | **Read-only** profiles mount a read-only volume. Writes fail with "media is write protected" (`STATUS_MEDIA_WRITE_PROTECTED`). | Copying into a read-only drive fails cleanly. |
+| FR-MNT-07 | M | **Read-only** profiles mount a read-only volume (not offered for RAM disks). Writes fail with "media is write protected" (`STATUS_MEDIA_WRITE_PROTECTED`). | Copying into a read-only drive fails cleanly. |
 | FR-MNT-08 | M | **Mount on start**: profiles with `mount_on_start` are mounted in parallel when the app starts. Profiles that need a prompt queue their prompts one at a time. | 5 such profiles mount in parallel at start-up. |
-| FR-MNT-09 | M | **Mount all** (toolbar) mounts every unmounted profile. **Unmount all** (toolbar and tray) unmounts everything. | Mount all with two profiles unmounted mounts both. |
+| FR-MNT-09 | M | **Mount all** (toolbar) mounts every unmounted profile. **Unmount all** (toolbar and tray) unmounts everything. When that would lose a RAM disk's contents, it asks first (FR-RAM-04). | Mount all with two profiles unmounted mounts both. |
 | FR-MNT-10 | M | **Unmount** flushes open handles and stops the WinFsp host. Unmount is not blocked by files Explorer has open; those handles are invalidated. | Unmount with a file open in Notepad completes; Notepad's next save shows an error. |
 | FR-MNT-11 | M | **Cancel**: a mount in *Connecting* can be cancelled from the row. | Cancel during a slow handshake returns to *Disconnected* within 1 s. |
 | FR-MNT-12 | M | **Open in Explorer** opens the drive root (`explorer.exe Z:\`). | An Explorer window opens at Z:\ showing the contents of the remote path. |
 
 ### 3.4 Connection state and reconnect (FR-REC)
 
-States, transitions and events are defined in §5.5.
+States, transitions and events are defined in §5.5. A RAM disk has no connection to lose, so none of this applies to it (FR-RAM-12).
 
 | ID | Pri | Requirement | Acceptance criterion |
 |---|---|---|---|
@@ -165,7 +170,7 @@ States, transitions and events are defined in §5.5.
 
 | ID | Pri | Requirement | Acceptance criterion |
 |---|---|---|---|
-| FR-NOT-01 | M | A Windows toast is shown when a mount fails, a connection is lost without auto-reconnect, reconnect stops (FR-REC-06), or a letter is reassigned (FR-MNT-04). | Each of the four events produces exactly one toast naming the profile and the error text from §7.8. |
+| FR-NOT-01 | M | A Windows toast is shown when a mount fails, a connection is lost without auto-reconnect, reconnect stops (FR-REC-06), a letter is reassigned (FR-MNT-04), or a RAM disk's save fails (FR-RAM-06). | Each of the five events produces exactly one toast naming the profile and the error text from §7.8. |
 | FR-NOT-02 | M | No toasts for successful mounts or successful reconnects. | Mount-on-start of 5 profiles produces no toasts. |
 | FR-NOT-03 | M | Toasts can be switched off in Settings. | With notifications off, the FR-NOT-01 events produce no toasts; row errors are still shown. |
 | FR-NOT-04 | M | Clicking a toast opens the main window with the profile selected, from the screen or from Action Center, whether or not the app is running (through a COM activator, §5.3). | Clicking a toast for "Dev box" shows the window with that row selected. |
@@ -183,9 +188,9 @@ States, transitions and events are defined in §5.5.
 | FR-APP-01 | M | **Single instance** per Windows user, enforced with the named mutex `Local\DriveMount`. A second launch brings the existing window to the front and exits. | Starting `drivemount.exe` twice leaves one process, with its window in front. |
 | FR-APP-02 | M | **Close to tray** (default on): the window's close button hides the window. With it off, closing quits (FR-APP-04). | With the setting on, × hides the window and the mounts stay; with it off, × starts the quit flow. |
 | FR-APP-03 | M | **Start with Windows** (default off) writes `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\DriveMount = "<exe>" --tray`. `--tray` starts without showing the window. | After sign-in, the tray icon appears, no window is shown, and mount-on-start profiles are mounted. Turning the setting off removes the Run value. |
-| FR-APP-04 | M | **Quit** with mounts present asks "Unmount N drives and quit?". On confirm, it unmounts everything and exits. | After confirming, no DriveMount drive letters remain and the process has exited. Cancel keeps everything as it was. |
-| FR-APP-05 | M | **Windows sign-out or shutdown** (`WM_QUERYENDSESSION`/`WM_ENDSESSION`): flush and unmount everything without asking, within 5 s. | Signing out while a file is being written does not block sign-out. The written part of the file is intact on the server. |
-| FR-APP-06 | M | **WinFsp missing or too old**: the main window shows a banner "WinFsp 2.1 or later is required to mount SSH and NFS drives" with a *Download WinFsp* button that opens https://winfsp.dev/rel/. Mount actions for WinFsp-backed profiles are disabled. | With WinFsp uninstalled, the banner shows and Mount buttons are disabled; profiles can still be edited. |
+| FR-APP-04 | M | **Quit** with mounts present asks "Unmount N drives and quit?". When a RAM disk in mode *None* holds data, the question also names it: "The contents of R: will be lost." (FR-RAM-04). On confirm, it saves the RAM disks in mode *Save on unmount* (FR-RAM-05), unmounts everything and exits. A save is not cut short by the 10 s limit of §5.3. | After confirming, no DriveMount drive letters remain and the process has exited. Cancel keeps everything as it was. A mode 2 RAM disk's image holds what it held at Quit. |
+| FR-APP-05 | M | **Windows sign-out or shutdown** (`WM_QUERYENDSESSION`/`WM_ENDSESSION`): flush and unmount everything without asking, within 5 s. **Exception (OD-9):** a RAM disk in mode *Save on unmount* with changes to save is saved however long it takes, and holds shutdown up meanwhile with the reason "Saving RAM disk R:". The 5 s apply to every other drive, which unmounts beside it. If the user forces shutdown, the previous image stays whole (FR-RAM-05). A mode *None* disk is lost without asking. | Signing out while a file is being written does not block sign-out. The written part of the file is intact on the server. Signing out with a 2 GiB mode 2 RAM disk holding unsaved files brings them back at the next sign-in (H-15). |
+| FR-APP-06 | M | **WinFsp missing or too old**: the main window shows a banner "WinFsp 2.1 or later is required to mount SSH, NFS and RAM drives" with a *Download WinFsp* button that opens https://winfsp.dev/rel/. Mount actions for WinFsp-backed profiles are disabled. | With WinFsp uninstalled, the banner shows and Mount buttons are disabled; profiles can still be edited. |
 | FR-APP-07 | M | **Crash handling**: a panic hook writes `crash-<timestamp>.txt` to the logs folder. The next start shows a notice with *Open logs folder*. | A forced panic (debug build) produces the file, and the notice appears on the next start. |
 
 ### 3.8 Settings (FR-SET)
@@ -233,6 +238,25 @@ These settings live only in `config.toml` and are not shown in the UI: `op_timeo
 | FR-NFS-04 | M | Reconnect follows FR-REC. NFS file handles stay valid across reconnects (stateless v3), so open handles keep working without reopening. | A copy that runs across a 10 s server restart completes, and the hashes match. |
 | FR-NFS-05 | M | `MNT3ERR_ACCES` or `MNT3ERR_PERM` at mount, and `NFS3ERR_ACCES` or `NFS3ERR_PERM` on the first call after it, map to E-NFS-ACCESS, with hints (client IP not in exports, `secure` option, wrong export path, wrong UID/GID). | Mounting an export that doesn't list the client's IP shows the E-NFS-ACCESS text. |
 
+### 3.11 RAM disks (FR-RAM), milestones M5 and M6
+
+A RAM disk's files live in DriveMount's memory and are served through WinFsp like SFTP and NFS (§5.11). Its persistence mode decides what survives an unmount ([ADR-0006](adr/0006-ram-disk-persistence.md)). Mode *Continuous* (3b) is M6's; M6-01 adds its requirements here, and until then validation refuses it (§7.3).
+
+| ID | Pri | Requirement | Acceptance criterion |
+|---|---|---|---|
+| FR-RAM-01 | M | **Profile fields:** name, size, persistence (with the timer for mode 2), image folder, drive letter and *Mount when DriveMount starts*; under *Advanced*, *Show as network drive* (FR-RAM-09). No server, login, remote path, *Test connection*, *Reconnect* or *Read-only*. | A RAM disk profile saved in the form survives a restart and mounts as a drive of its size. |
+| FR-RAM-02 | M | **Size:** from 16 MiB to 80% of this PC's physical memory, with a warning above 50% (OD-10). The size is a hard limit: file data and directory entries both count, and a write or create past it fails as *disk full* (`STATUS_DISK_FULL`). Free space in Explorer is the size less what is used. | Writes just under, exactly at and past the limit succeed, succeed and fail; Explorer's free space matches `statfs`. A size of 81% of RAM cannot be saved. |
+| FR-RAM-03 | M | **Persistence modes:** *None* (nothing kept); *Save on unmount* (an image at each of FR-RAM-05's triggers), optionally *and every N minutes* (5–1440); *Continuous* (M6). | Each mode can be chosen in the form; *Continuous* is not offered before M6. |
+| FR-RAM-04 | M | **Loss warnings (OD-9):** the form shows, under *Persistence*, what the chosen mode can lose (§7.2). Saving a new profile in mode *None*, or in mode 2 without the timer, or changing an existing one to either, asks once to acknowledge it. Unmounting a mode *None* disk that holds data, *Unmount all*, Quit and deleting its profile say "The contents of R: will be lost" and name each such drive (§7.4.4). | Window tests for each mode's text and the acknowledgement; engine tests for each prompt, which never shows for an empty disk or a mode 2 disk. |
+| FR-RAM-05 | M | **Saving (mode 2):** at unmount, *Unmount all*, Quit, Windows sign-out and shutdown (FR-APP-05), *Save now* on the connection page, and on the timer when it is on. The timer and unmounting save only if something changed since the image was loaded or last saved. A save is atomic: the previous image stays whole until the new one is complete on disk. File operations are held up only while the snapshot is taken (under 1 ms), never for the writing. | Engine tests for each trigger, including "nothing changed, nothing written"; a write during a periodic save loses nothing; a kill in the middle of a save still loads the previous image. |
+| FR-RAM-06 | M | **A failed save** (disk full, folder gone, access denied) leaves the previous image, shows E-RAM-SAVE on the row and as a toast (FR-NOT-01), and keeps the disk mounted. An unmount whose save failed asks "Unmount anyway and lose the changes since 14:02?" (§7.4.4). Where nobody can be asked (sign-out, shutdown), the drive goes and the previous image stays, with the failure in the log. | A save to a full disk shows E-RAM-SAVE and leaves the old image byte for byte. |
+| FR-RAM-07 | M | **Loading (mode 2):** at mount the image is read and checked before the drive appears, with the row showing *Loading… 40%*. A missing image mounts an empty disk (a new one). An image that fails its check refuses the mount with E-RAM-IMAGE and keeps the file (OD-12); the error offers *Mount empty*, which renames it `<id>.dmram.bad` and mounts an empty disk. An image bigger than the profile's size refuses the mount with E-RAM-FULL. A chosen image folder that is not there (a removed USB disk) refuses the mount with E-RAM-IMAGE, rather than mount an empty disk whose next save would replace the image. *Cancel* during loading leaves the image untouched. | Tests for a corrupt, a truncated and an over-sized image; *Mount empty* leaves the `.bad` file and an empty drive. |
+| FR-RAM-08 | M | **Image folder (OD-8):** chosen per disk, defaulting to `%LOCALAPPDATA%\DriveMount\ramdisks\<id>\`, which is created when first needed. A chosen folder must exist, be writable, and not be on a drive of any DriveMount profile or under `\\drivemount\`: a process that does I/O on its own WinFsp drive cannot be killed (spike M5-01 §6), which would break NFR-REL-04. | The form refuses a folder on R: when R: is a DriveMount drive; a folder that cannot be written is refused. |
+| FR-RAM-09 | M | **Local disk or network drive (OD-7):** a RAM disk mounts as a **local disk** by default: no volume prefix, Explorer shows "Scratch (R:)" as *Local Disk*, with the profile's name as its label. *Show as network drive*, under *Advanced*, mounts it as the other drives are (FR-MNT-05). The local disk's limits are documented in the user guide: it has no volume GUID, so programs that canonicalise paths fail or warn on it (Rust's `canonicalize`, strict `realpath`); deleting has no Recycle Bin (as on the network drives); creating small files is about 3× slower (spike M5-01 §2). | Explorer and WMI show *Local Disk* (`DriveType` 3) by default, and a network drive with the setting on. |
+| FR-RAM-10 | M | **Memory (OD-10):** a RAM disk's data is ordinary process memory, not locked, so Windows may page it out when memory runs short; the user guide says so. Memory goes back to Windows when the disk is unmounted. | The process's working set falls back within 1 s of unmounting a full 4 GiB disk. |
+| FR-RAM-11 | M | **Changes:** size, persistence, the image folder and *Show as network drive* are locked while the disk is mounted (FR-PROF-08) and apply at the next mount. A size below what the disk's image holds is refused. Changing the image folder of a mode 2 disk moves its image there on Save. | Shrinking a mode 2 disk below its image's size shows the §7.3 message; changing its folder moves `<id>.dmram`. |
+| FR-RAM-12 | M | **No connection:** a RAM disk is never *Reconnecting* or in *Error (Connection lost)*. *Reconnect* is not shown, resume and network changes do not touch it, and Windows' sleep keeps its contents. | A sleep and resume with a mounted RAM disk leaves its files and its state as they were. |
+
 ---
 
 ## 4. Non-functional requirements
@@ -249,7 +273,7 @@ These settings live only in `config.toml` and are not shown in the UI: `op_timeo
 | NFR-PERF-01 | Cold start to window visible (from process creation to first frame, logged) | < 250 ms |
 | NFR-PERF-02 | Cold start with `--tray` to tray icon visible | < 150 ms |
 | NFR-PERF-03 | Size of `drivemount.exe` (release, stripped) | < 30 MB |
-| NFR-PERF-04 | Idle working set after 60 s: no mounts / each additional idle mount | < 40 MB / < 8 MB |
+| NFR-PERF-04 | Idle working set after 60 s: no mounts / each additional idle mount (not counting a RAM disk's contents) | < 40 MB / < 8 MB |
 | NFR-PERF-05 | CPU while idle with 5 mounts | < 0.1% average over 10 min; no periodic wake-ups apart from keep-alives |
 | NFR-PERF-06 | Sequential read and write of a 1 GB file through Explorer copy, compared with OpenSSH `sftp` get/put on the same link | ≥ 90% (LAN and WAN) |
 | NFR-PERF-07 | Copying 10,000 × 4 KB files to the drive (robocopy) on LAN | ≤ 3× the time of `scp -r` (relaxed from 1.3× in M2-08: robocopy needs about 10 round trips a file where `scp` streams, docs/perf/v1.md) |
@@ -264,7 +288,7 @@ These settings live only in `config.toml` and are not shown in the UI: `op_timeo
 | NFR-REL-01 | **Data integrity**: for any file written through the drive, close → reopen → SHA-256 equals the source. This is tested for sizes 0 B, 1 B, 4095 B, 4 KiB, 1 MiB + 1 B and 1 GiB, and with `fsx` (§10.3). |
 | NFR-REL-02 | **Visibility**: a file created, renamed or deleted through the drive shows in the very next directory listing (no stale cache from our own changes). |
 | NFR-REL-03 | **Bounded waits**: no WinFsp callback blocks longer than `op_timeout_secs`. |
-| NFR-REL-04 | **No orphans**: after the process exits for any reason, including a crash or a kill from Task Manager, no DriveMount drive letter remains. |
+| NFR-REL-04 | **No orphans**: after the process exits for any reason, including a crash or a kill from Task Manager, no DriveMount drive letter remains. This holds only while DriveMount does no I/O on its own drives (spike M5-01 §6), so nothing it writes, a RAM disk's image included, may be on one (FR-RAM-08). |
 | NFR-REL-05 | **Config safety**: config writes are atomic (write a temp file in the same folder, flush it, then replace the file with `MoveFileExW`, through `tempfile`'s `persist`). The previous good file is kept as `config.toml.bak`. A config that cannot be parsed is never overwritten; the app starts read-only and shows an error. |
 | NFR-REL-06 | **Soak**: 4 h with 5 mounts, a network drop every 20 minutes and a sleep/resume cycle every 40 minutes. There must be no data mismatch, no leak (working set growth < 10%) and no stuck state. The owner shortened it from 72 h on 2026-11-13: the development PC cannot be given over for three days. `scripts/soak/soak.ps1` runs it, with `-Hours` for a longer run. For v1 the owner accepted it on 2026-11-13 without a second 4 h run: the first failed on three files lost across sleeps and working set +10.8%; the cause was fixed (§5.6, work owed after a close) and a 20-minute run with drops and sleeps had no data fault ([reliability/v1.md](reliability/v1.md)). |
 
@@ -296,7 +320,7 @@ These settings live only in `config.toml` and are not shown in the UI: `op_timeo
 |---|---|
 | NFR-MAINT-01 | Rust stable, edition 2024. The minimum Rust version (MSRV) is pinned in `rust-toolchain.toml`. |
 | NFR-MAINT-02 | CI runs `cargo fmt --check` and `cargo clippy -- -D warnings`. |
-| NFR-MAINT-03 | Protocol crates (`drivemount-vfs`, `drivemount-sftp`, `drivemount-nfs`) must not depend on Windows APIs, so they build and test on Linux. |
+| NFR-MAINT-03 | Protocol crates (`drivemount-vfs`, `drivemount-sftp`, `drivemount-nfs`, `drivemount-ram`) must not depend on Windows APIs, so they build and test on Linux. |
 | NFR-MAINT-04 | Structured logging with `tracing`; each mount is a span carrying the profile ID and name. |
 
 ### 4.6 Licensing (NFR-LIC)
@@ -340,6 +364,8 @@ DriveMount is open source under **GPL-3.0-or-later**, with WinFsp used through t
           ▲ SSH :22                ▲ NFS :2049/:111                ▲ SMB :445 (by Windows)
 ```
 
+From M5, `drivemount-ram` sits beside `drivemount-sftp` and `drivemount-nfs`: a `RemoteFs` held in memory, mounted through the same WinFsp adapter, with no network at all (§5.11).
+
 ### 5.2 Workspace layout
 
 ```
@@ -362,6 +388,8 @@ drivemount/
     drivemount-winfsp/              Adapter RemoteFs → winfsp::FileSystemContext; volume params; mount/unmount
     drivemount-smb/                 [M3] WNetAddConnection2W / WNetCancelConnection2W / health check
     drivemount-nfs/                 [M4] RemoteFs over nfs3_client (MOUNT, NFSv3, portmap, AUTH_SYS)
+    drivemount-ram/                 [M5] RamFs: in-memory RemoteFs with a size limit and snapshots; image
+                             format, writer and reader (ADR-0006)                     (no Windows deps)
     drivemount-win/                 Small Windows helpers: Credential Manager, Run key, SHChangeNotify, power,
                              session and network notifications, single-instance mutex, toasts
   apps/
@@ -376,7 +404,7 @@ drivemount/
 Dependencies between the crates. Only `drivemount-vfs` is shared, so there is no cycle, and `drivemount-core` stays platform-independent, with its tests running on Linux:
 
 ```
-drivemount-vfs ◀── drivemount-sftp, drivemount-nfs                 (portable)
+drivemount-vfs ◀── drivemount-sftp, drivemount-nfs, drivemount-ram (portable)
 drivemount-vfs ◀── drivemount-core                          (portable)
 drivemount-vfs ◀── drivemount-winfsp, drivemount-smb, drivemount-win      (Windows; empty crates on other platforms)
 drivemount-win ◀── drivemount-winfsp                        (the Explorer label and notifications)
@@ -389,11 +417,11 @@ apps/drivemount ──▶ all of the above
 - **One process** holds the UI and the engine. It runs unelevated in the user's session, so drive letters land in the user's logon session and are visible to their Explorer.
 - **UI thread**: runs the Slint event loop, and shows toasts. Everything reaches Slint through `invoke_from_event_loop`.
 - **Toast activator thread** (`drivemount_win::toast`): in the multithreaded apartment, it registers the COM class named by the AUMID key's `CustomActivator` (§9). Windows calls its `INotificationActivationCallback::Activate` on a COM thread for every click on a toast, on screen or in Action Center; a toast still on screen also fires its own `Activated` event, and both go to the window, where a second one changes nothing. If the app is not running, Windows starts the exe (with `-Embedding`) and makes the call once the class is registered. M2-04 chose this over `activationType="protocol"`, which starts a new process for every click, even with the app running, and so needs the single-instance hand-over of FR-APP-01 to work at all.
-- **System events thread** (`drivemount_win::events`): a hidden top-level window, not a message-only one, as those get no broadcasts. It receives `WM_POWERBROADCAST` and `WM_QUERYENDSESSION`/`WM_ENDSESSION`. It has a thread of its own because the session's end is handled inside `WM_ENDSESSION`: Windows waits for that message, and may end the process once it returns. Network changes come from `NotifyIpInterfaceChange` and `NotifyUnicastIpAddressChange`, on the system's thread pool. Resume and network changes are handled as below (§5.5, "Network changes"); the session's end unmounts everything from that thread, for at most 4 s, then quits the event loop (FR-APP-05).
+- **System events thread** (`drivemount_win::events`): a hidden top-level window, not a message-only one, as those get no broadcasts. It receives `WM_POWERBROADCAST` and `WM_QUERYENDSESSION`/`WM_ENDSESSION`. It has a thread of its own because the session's end is handled inside `WM_ENDSESSION`: Windows waits for that message, and may end the process once it returns. Network changes come from `NotifyIpInterfaceChange` and `NotifyUnicastIpAddressChange`, on the system's thread pool. Resume and network changes are handled as below (§5.5, "Network changes"); the session's end unmounts everything from that thread, for at most 4 s, then quits the event loop (FR-APP-05). A RAM disk's save is the exception (OD-9): it runs to the end, with `ShutdownBlockReasonCreate` giving the reason "Saving RAM disk R:", while the other drives keep their 4 s. Windows shows that reason on its screen of programs holding shutdown up, where the user can force it; the previous image then stays (§5.11). M5-08 settles which of the two messages the save holds up, and H-15 checks it on a real sign-out and restart.
 - **Tray thread** (`drivemount_win::tray`): the notification-area icon, on `Shell_NotifyIconW` directly, with a hidden top-level window of its own, so that it hears `TaskbarCreated` and puts the icon back when Explorer restarts, and the menu's modal loop holds up nothing else. Clicks and menu choices reach the window through `invoke_from_event_loop`; the window sends the icon, tooltip and menu after every change to its list. If the shell does not take the icon, it is tried again every 2 s for a minute, and on `TaskbarCreated`. M2-03 chose this over Slint's `SystemTrayIcon` (its Windows menu has no check marks, and its window is message-only, so the icon is lost when Explorer restarts) and over `tray-icon` (it ignores a failed `NIM_ADD`, so the app could not know the window has no way back).
 - **Single instance** (`drivemount_win::instance`, FR-APP-01): before anything else, even the log, the app creates the mutex `Local\DriveMount`. If it existed already, the app looks for the running one's window for up to 5 s, lets it take the foreground (`AllowSetForegroundWindow`), posts it the registered message `DriveMount.ShowWindow`, and exits with 0, writing nothing. That window is message-only, of class `DriveMountInstance`, titled with the mutex's name, on a thread of its own; the message brings the main window up through `invoke_from_event_loop`. A mutex that cannot be made is logged, and the app runs anyway. `examples/connect.rs` uses `Local\DriveMount.Preview`, so it runs beside the app; a debug build takes the name from `DRIVEMOUNT_TEST_INSTANCE` if set, for the tests of the real exe.
 - **Start in the tray** (FR-APP-03): `--tray` starts with the window hidden once the icon is in the tray. At sign-in Explorer may still be starting, so the app looks every 0.5 s for 70 s, longer than the tray's own minute of retries, and shows the window if the icon never got in, as there would be no way to it. Without a tray at all, the window shows at once. Any other argument, such as COM's `-Embedding` (toasts, above), starts the app as usual.
-- **Quitting** (FR-APP-04): the tray's *Quit*, and × when it does not hide, ask "Unmount N drives and quit?" in the window (brought up if hidden) while any profile is *Connecting*, *Mounted* or *Reconnecting*, the profiles *Unmount all* would take. *Unmount and quit* or nothing to ask ends the event loop; then the drives go, for at most 10 s. *Cancel* and Esc leave everything as it was.
+- **Quitting** (FR-APP-04): the tray's *Quit*, and × when it does not hide, ask "Unmount N drives and quit?" in the window (brought up if hidden) while any profile is *Connecting*, *Mounted* or *Reconnecting*, the profiles *Unmount all* would take. *Unmount and quit* or nothing to ask ends the event loop; then the drives go, for at most 10 s. *Cancel* and Esc leave everything as it was. RAM disks in mode *Save on unmount* are saved first, before the event loop ends, with the progress on their rows; the 10 s count from then. A mode *None* disk holding data is named in the question (FR-APP-04).
 - **Crash hook** (FR-APP-07): installed first, once the logs folder is known. It writes the report (§6.4), logs the panic at Error, and then the default hook runs; the release build's `panic = "abort"` ends the process after that. A debug build unwinds as usual.
 - **Tokio runtime**: multi-threaded with 2–4 workers. All network I/O, the mount manager and the reconnect timers run here.
 - **WinFsp dispatcher threads**: WinFsp calls our `FileSystemContext` on its own thread pool, sized by `winfsp_threads`. Each callback runs `runtime_handle.block_on(timeout(op_deadline, fut))`. Dispatcher threads are not Tokio threads, so `block_on` is allowed there.
@@ -405,7 +433,7 @@ apps/drivemount ──▶ all of the above
 ### 5.4 Core abstractions (summary; `drivemount-vfs` holds the signatures and their full contract)
 
 ```rust
-/// Async file system operations on a remote. Implemented by drivemount-sftp and drivemount-nfs.
+/// Async file system operations on a remote. Implemented by drivemount-sftp, drivemount-nfs and drivemount-ram.
 #[async_trait]
 pub trait RemoteFs: Send + Sync + 'static {
     async fn stat(&self, path: &RemotePath) -> FsResult<Attr>;            // follows symlinks
@@ -424,6 +452,9 @@ pub trait RemoteFs: Send + Sync + 'static {
     async fn rename(&self, from: &RemotePath, to: &RemotePath, replace: bool) -> FsResult<()>;
     async fn statfs(&self) -> FsResult<FsStats>;
     fn capabilities(&self) -> Capabilities;   // posix_rename, fsync, statvfs, max_read, max_write
+    // M5-05: the name a Windows name means in `dir`, ignoring case as §5.6 does. The default lists
+    // the directory; RamFs answers from its own index, so a RAM drive needs no CachedFs (§5.11).
+    async fn find_name(&self, dir: &RemotePath, windows_name: &str) -> FsResult<Option<String>>;
 }
 
 /// Creates (and re-creates on reconnect) a RemoteFs session for one profile.
@@ -435,13 +466,15 @@ pub trait Connector: Send + Sync + 'static {
 }
 
 /// What the MountManager drives. Two kinds of implementation:
-///  - WinFspBackend<C: Connector>: hosts a RemoteFs as a drive (SFTP, NFS)
+///  - WinFspBackend<C: Connector>: hosts a RemoteFs as a drive (SFTP, NFS, RAM from M5)
 ///  - SmbBackend: native Windows mapping (M3)
 #[async_trait]
 pub trait MountBackend: Send + Sync + 'static {
     async fn mount(&self, letter: DriveLetter, prompter: &dyn Prompter) -> Result<(), MountError>;
-    async fn unmount(&self) -> Result<(), MountError>;   // may refuse with FilesOpen (SMB, FR-SMB-04)
-    async fn unmount_forced(&self) -> Result<(), MountError>;   // never refuses; default: unmount
+    async fn unmount(&self) -> Result<(), MountError>;   // may refuse with FilesOpen (SMB, FR-SMB-04) or SaveFailed (RAM, FR-RAM-06)
+    async fn unmount_forced(&self) -> Result<(), MountError>;   // never refuses; default: unmount. RAM: still saves, and a failed save keeps the previous image
+    async fn save_now(&self) -> Result<SystemTime, MountError>;   // M5-08, RAM mode 2: Save now and the timer; default: NotSupported
+    fn ram_status(&self) -> Option<watch::Receiver<RamStatus>>;   // M5-05: size, used, loading or saving progress, last saved; default: None
     async fn reconnect(&self, prompter: &dyn Prompter) -> Result<(), MountError>;   // same drive, new session
     fn health(&self) -> watch::Receiver<Health>;   // Ok | Lost(reason): Lost once per loss, until a reconnect works
     fn reconnects_itself(&self) -> bool;   // Windows reconnects it (SMB); default: false
@@ -501,6 +534,7 @@ What the table leaves open (`drivemount_core::manager`):
 - **Letters:** a letter is held from when it is chosen until the mount ends, because a drive only shows as taken once it is up, and profiles mounting together would otherwise all choose Z:. *auto*'s "next free letter" (FR-MNT-04) is the highest one free, as for *Auto*. A letter the backend finds taken after the check, as it may be after a long dialog, is dealt with the same way, without asking the user again. E-LETTER-TAKEN only comes from a profile's own letter under *fail*.
 - **What is not mounted:** a profile that breaks a rule of §7.3 (only a key file's name is looked at), and one the file holds but the model cannot (§6.1). Both are refused with no event.
 - **Test connection** has nothing to do with this table, and stores nothing, whatever the user ticks: the profile may never be saved.
+- **RAM disks** (M5) use the same states, with no connection behind them. *Connecting* is loading the image (FR-RAM-07), and *Cancel* drops what was loaded. *Unmounting* is saving it (FR-RAM-05), then stopping the drive. Their health is always `Ok`, so they never reach *Reconnecting* or *Error (Connection lost)*, and resume and network changes pass them by (FR-RAM-12). An unmount whose save fails goes back to *Mounted* with `SaveFailed`, for the UI to ask (FR-RAM-06), as an SMB drive does with `FilesOpen`; where nobody can be asked, the manager calls `unmount_forced`. A failed periodic save or *Save now* leaves the state as it is and sets the row's error (E-RAM-SAVE), which the next successful save clears.
 
 ### 5.6 VFS layer (drivemount-vfs)
 
@@ -520,7 +554,8 @@ What the table leaves open (`drivemount_core::manager`):
 - **Size.** Each of the three caches holds at most 10,000 entries, least recently used going first. A listing counts as one plus one per directory entry, so a directory of 10,000 or more entries is not cached.
 - **Names, for case-insensitive lookups** (M2-08). Each listing also keeps the directory's names, indexed by how they compare on Windows ignoring case, with the listing's TTL. Unlike the listing, the names are updated in place by this mount's own creates, `mkdir`s, removes and renames that succeed, and dropped by one whose outcome is unknown, so filling a folder lists it once rather than once per new file (NFR-PERF-07). They have their own limit of 20,000, counted the same way, so a folder of 10,000 files still has its names kept. Changes by other clients show when the TTL runs out, as for listings.
 - **Other clients.** Changes made by others, and local changes that reach a path through a symbolic link, show up when the TTL runs out.
-- **Kernel-side caches.** WinFsp's own caches are configured **short and never infinite**: `FileInfoTimeout` = 1000 ms. This fixes NEO's NUL-byte bug class. Final values are confirmed in spike M0-1.
+- **Kernel-side caches.** WinFsp's own caches are configured **short and never infinite**: `FileInfoTimeout` = 1000 ms. This fixes NEO's NUL-byte bug class. Final values are confirmed in spike M0-1. **RAM disks are the exception** (M5): nothing but the drive can change them, so they use `INFINITE` (§5.11).
+- **RAM disks** have none of this section's caches, no read-ahead and no write-behind: each exists to hide a round trip, and a RAM disk has none (§5.11).
 
 **Reads.**
 - Each open handle tracks sequential access. On sequential reads, read-ahead grows from 128 KiB to 4 MiB.
@@ -635,11 +670,11 @@ A timeout reported by the backend itself counts the same as an expired deadline.
 | `MaxComponentLength` | 255 |
 | `CaseSensitiveSearch` / `CasePreservedNames` / `UnicodeOnDisk` | false / true / true |
 | `PersistentAcls` | false; fixed security descriptor giving the mounting user alone full control, and naming that user as owner and group: `O:<sid>G:<sid>D:P(A;;FA;;;<sid>)`. Not the Everyone descriptor of spike M0-1: `\\drivemount\<slug>` is reachable by other users of the PC, and they would act with this user's server login. |
-| `ReadOnlyVolume` | `read_only`. This only tells programs: WinFsp's driver still passes changes down, so the adapter refuses them with `STATUS_MEDIA_WRITE_PROTECTED`. Opening a file with write access works, so that a program asking for `MAXIMUM_ALLOWED` is not turned away; the write itself fails. |
-| `VolumePrefix` | `\drivemount\<profile-slug>` (network-drive mode). The slug is the name in lower-case ASCII, up to 32 characters, with anything else as `-`, then the first 8 hex digits of the id: `nas-backup-6f1c2c1e`. The id keeps it unique, since "a b" and "a-b" are different names, and it is taken at each mount. |
-| `FileSystemName` | `DM-SFTP` / `DM-NFS` |
-| Volume label | profile name, ≤ 32 chars |
-| `FileInfoTimeout` | 1000 ms (see §5.6) |
+| `ReadOnlyVolume` | `read_only` (always false for a RAM disk). This only tells programs: WinFsp's driver still passes changes down, so the adapter refuses them with `STATUS_MEDIA_WRITE_PROTECTED`. Opening a file with write access works, so that a program asking for `MAXIMUM_ALLOWED` is not turned away; the write itself fails. |
+| `VolumePrefix` | `\drivemount\<profile-slug>` (network-drive mode). The slug is the name in lower-case ASCII, up to 32 characters, with anything else as `-`, then the first 8 hex digits of the id: `nas-backup-6f1c2c1e`. The id keeps it unique, since "a b" and "a-b" are different names, and it is taken at each mount. A RAM disk has none, so it is a local disk whose letter WinFsp sets with `DefineDosDevice`, unless *Show as network drive* is on (FR-RAM-09, §5.11). |
+| `FileSystemName` | `DM-SFTP` / `DM-NFS` / `DM-RAM` |
+| Volume label | profile name, ≤ 32 chars. A local-disk RAM drive needs no `_LabelFromReg`: Explorer shows the label itself |
+| `FileInfoTimeout` | 1000 ms (see §5.6); `INFINITE` for a RAM disk (§5.11) |
 | `PostCleanupWhenModifiedOnly` | true |
 | `VolumeSerialNumber` / `VolumeCreationTime` | fixed per profile / mount time |
 | `PassQueryDirectoryFileName` | true, for `GetDirInfoByName` |
@@ -706,7 +741,7 @@ Confirmed by spike M0-1 (`docs/spikes/m0-1-winfsp.md`): unelevated network-mode 
 | Read-only volume | `STATUS_MEDIA_WRITE_PROTECTED` |
 | Deadline exceeded | `STATUS_IO_TIMEOUT` |
 | Connection lost / reconnecting past deadline | `STATUS_NETWORK_UNREACHABLE` |
-| Disk full (`SSH_FX_FAILURE` after statvfs shows 0 free, or NFS `NOSPC`) | `STATUS_DISK_FULL` |
+| Disk full (`SSH_FX_FAILURE` after statvfs shows 0 free, NFS `NOSPC`, or a RAM disk at its size) | `STATUS_DISK_FULL` |
 | The session's limit on open files | `STATUS_TOO_MANY_OPENED_FILES` |
 | Anything else | `STATUS_UNEXPECTED_NETWORK_ERROR`, logged with details |
 
@@ -772,6 +807,34 @@ Confirmed by spike M0-1 (`docs/spikes/m0-1-winfsp.md`): unelevated network-mode 
   - `RENAME` always replaces, so a rename that must not replace looks the target up first (not atomic, as on an SFTP server without `posix-rename`);
   - path → handle through LOOKUP chains, cached for the profile's cache TTL (M4-02). A symbolic link at the end of a path is followed when its target is relative or an absolute path inside the export; any other link, and a link in the middle of a path, count as missing. Names that are not UTF-8 are left out of listings.
 - NFSv4.1 (`nfs-rs`) is a later option. It adds single-port operation (2049).
+
+### 5.11 RAM disk (drivemount-ram), M5
+
+Spike M5-01 (`docs/spikes/m5-01-ram.md`) measured the choices below; [ADR-0006](adr/0006-ram-disk-persistence.md) holds the persistence design and the image format.
+
+**`RamFs`,** grown from the test-only `MemFs`, which stays for tests (M5-03):
+- **One lock** over the whole tree. Per-file locks were no faster behind WinFsp's 8 dispatcher threads (M5-01 §3): the time goes to the trips between kernel and user mode.
+- **Pages** of 64 KiB, as `Arc<[u8]>`, changed by copy-on-write, so a snapshot copies pointers, not data. A file's last page is cut to the bytes it uses, so 100,000 files of 1 KiB take well under 1 GiB. Pages come from the Rust heap and are not locked (OD-10).
+- **The size limit** counts file data and a fixed cost per directory entry, set in M5-03 from measurement. A write or create past it fails with `NoSpace` (`STATUS_DISK_FULL`, §5.8), and `statfs` reports the size and what is used. There is no `max_write` limit.
+- **Names** are stored as given, case included, with an index per directory by how names compare on Windows ignoring case. `find_name` (§5.4) answers from it, with the same rule as §5.6: an exact match first, then a case-insensitive one only when exactly one entry matches.
+- **A change counter** goes up with every change, so a save can tell whether there is anything to save.
+- Symbolic and hard links cannot be made (§5.6), so a RAM disk has none.
+
+**The drive** (M5-05):
+- **`RamConnector`** gives back the same `Arc<RamFs>` on every connect, as NFS's connector can (§5.10), so a "reconnect" could never empty the drive. `probe` always answers, and nothing ends the session by itself.
+- **No `CachedFs`, no read-ahead, no write-behind.** The adapter resolves Windows names through `find_name` rather than `CachedFs`, whose name indexes stop at 20,000 names in all, past which every create lists the folder: 100,000 files in one folder never finished in M5-01. The deadline and session layers stay, as the adapter is built on them; with one session forever they cost next to nothing, and NFR-REL-03 still holds.
+- **WinFsp's kernel cache is on** (`FileInfoTimeout` = `INFINITE`). Without it every read and write goes to user mode and the RAM disk is slower than an NVMe disk; with it random 4 KiB I/O was 6× faster and close to NTFS (M5-01 §3). It is safe because only the drive changes a RAM disk, unlike a server (§5.6). Its costs: cached data is in memory twice (the cache's copy is standby memory, which Windows can take back), and a closed file stays open in the file system until the cache lets it go, so a deleted file's memory can come back late. M5-03 measures memory use with it on.
+- **Local disk or network drive (OD-7, FR-RAM-09).** By default no `VolumePrefix`: WinFsp sets the letter with `DefineDosDevice`, unelevated, and it is a *Local Disk* (`DriveType` 3) in Explorer and WMI, labelled with the profile's name, and not listed by `net use`. A kill removes the letter as for the network drives (163 ms in M5-01). Such a volume has **no volume GUID**: that comes from the mount manager (mount point `\\.\R:`), which refuses an unelevated process (`STATUS_ACCESS_DENIED`). So `GetVolumeNameForVolumeMountPointW` and `GetFinalPathNameByHandleW` with DOS or GUID names fail with 1005 `ERROR_UNRECOGNIZED_VOLUME`, and programs that canonicalise paths through them fail or warn. Closing a written file costs about 1.1 ms against 85 µs as a network drive, likely Defender scanning local volumes. *Show as network drive* gives the drive the `\drivemount\<slug>` prefix and `_LabelFromReg` of the other drives (§5.8), where canonical paths work (`\\?\UNC\drivemount\…`).
+- **Memory goes back** at unmount: the `RamFs` is dropped once the drive has stopped and its last handle is closed (FR-RAM-10).
+
+**Saving and loading (mode 2; M5-07, M5-08):**
+- **A save** takes a snapshot under the lock (under 1 ms), writes `<id>.dmram.tmp` from it on a blocking thread, calls `FlushFileBuffers`, then `MoveFileExW(MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)` over `<id>.dmram`. It counts as done only after the flush and the replace. Writes go on meanwhile at RAM speed. One save at a time per disk: a trigger that comes during a save waits for it, then saves only if something changed since its snapshot.
+- **Where the calls live:** the format, the writer and the reader are in `drivemount-ram`, over any `Write` and `Read`, so they test on Linux. Opening the file, the flush and the replace go through a small function of `drivemount-win` on Windows, and through `std::fs` (`sync_all`, `rename`) elsewhere.
+- **How long:** the disk's write rate. M5-01: 1 GiB in 0.7 s, 8 GiB in about 4 s on an NVMe disk; about 390 MiB/s on a SATA SSD. So the 4 s of sign-out (§5.3) hold about 8 GiB on that NVMe disk and 1.5 GiB on SATA; a larger save holds shutdown up (OD-9, FR-APP-05). The creation warning can give an estimate for the image folder's disk.
+- **Loading** reads and checks the whole image in the background before the drive is started, reporting progress to the row (`RamStatus`). M5-01 read 8 GiB cold in about 3.4 s on NVMe.
+- **The image folder** is checked at mount as at Save (FR-RAM-08): a letter that any profile holds or prefers, or a path under `\\drivemount\`, is refused. The default folder is created at the first save; a chosen one must exist.
+- **The timer** is a Tokio interval per mounted mode 2 disk, started at mount and dropped at unmount; a tick with nothing changed writes nothing.
+- **Session end:** the mode 2 saves and the other unmounts start together. `ShutdownBlockReasonCreate` is set before the first save starts and destroyed after the last ends (§5.3). A forced shutdown kills the process with the `.tmp` file part-written; the previous image is whole, and the next save replaces the `.tmp`.
 
 ---
 
@@ -855,6 +918,19 @@ key_path = ""
 # mount_on_start = true
 # auto_reconnect = true
 # cache_ttl_secs = 5
+
+# M5 example
+# [[profiles]]
+# id              = "33333333-4444-4555-8666-777777777777"
+# name            = "Scratch"
+# protocol        = "ram"
+# size_mib        = 4096
+# persistence     = "snapshot"     # none | snapshot | continuous (M6)
+# save_every_mins = 0              # snapshot only: 0 = only at unmount and the other triggers; else 5..=1440
+# image_dir       = ""             # "" = %LOCALAPPDATA%\DriveMount\ramdisks\<id>\
+# network_drive   = false          # Advanced: Show as network drive (OD-7)
+# drive_letter    = "R"
+# mount_on_start  = true
 ```
 
 - **`ui-state.toml`,** beside this file, holds the window's size and position (§7.1). It is apart because moving a window should not rewrite and back up the profiles, and because it still works when this file is read-only. Anything wrong with it costs only what it held.
@@ -868,6 +944,8 @@ key_path = ""
 - **Required in a profile:** `id`, `name`, `protocol`, `host`, `username`, `auth`, and `host` and `auth` in `jump`. The others take the defaults above: no `drive_letter` is Auto, no `key_path` is blank. No `username` in `jump`, or a blank one, is the profile's own (§7.3).
 - **Required in an SMB profile:** `id`, `name`, `protocol`, `server`, `share`, `auth`. No `sub_path`, `domain` or `username` is blank (*Current Windows user* needs no user; §7.3 asks for one with the other methods). An SMB profile has none of the SFTP keys, nor `cache_ttl_secs` and `keepalive_secs`; `auto_reconnect` is kept but Windows reconnects the drive whatever it says (§5.9).
 - **Required in an NFS profile (M4-05):** `id`, `name`, `protocol`, `server`, `export`. The others take the defaults above: UID and GID 1000, the portmapper for both ports, a reserved source port. There is no key for the NFS version, as v3 is the only one (FR-NFS-01); a later version adds one, and an older DriveMount keeps it as an unknown key. An NFS profile has no secret (AUTH_SYS has none, §8.4), so no `auth`, `username` or `remember`, and no `keepalive_secs`: the drive's own probe is an NFS `NULL` call (§5.10). `cache_ttl_secs` is also how long a path's file handle is trusted (§5.10).
+- **Required in a RAM profile (M5-04):** `id`, `name`, `protocol`, `size_mib`. The others take the defaults: `persistence = "none"`, no timer, the default image folder, a local disk. It has no secret, server or user, and no `read_only`, `auto_reconnect`, `cache_ttl_secs` or `keepalive_secs` (FR-RAM-01, FR-RAM-12). In the model it is `Protocol::Ram(RamProfile { size_mib, persistence, image_dir, network_drive })`, with `Persistence::None`, `Persistence::Snapshot { every_mins: Option<u32> }` and `Persistence::Continuous { delay_ms }` (M6, refused by §7.3 until then). The 80% limit of §7.3 is this PC's: a profile copied from a PC with more memory loads, is marked, and cannot be mounted until its size is lowered.
+- The `ram` protocol is additive, so `schema_version` stays 1. An older DriveMount, which does not know it, lists such a profile as unreadable and writes it back as it was (above), as M3-03 did for SMB; its image is left alone.
 - `key_path` and `remember` stay in the file for an auth method with no use for them. When a profile changes protocol, only its unknown keys go along.
 - `show_other_drives` came with M3 and changes no existing key, so `schema_version` stays 1: an older file reads without a migration and gains the key at the next save.
 
@@ -899,6 +977,18 @@ The value is stored as UTF-16LE. Credential Manager holds at most 2560 bytes, so
 - **Location:** `%LOCALAPPDATA%\DriveMount\logs\drivemount.log`, rolled at midnight UTC and at 5 MiB to `drivemount.log.1`, up to `drivemount.log.6`, so 7 files of at most 5 MiB each. A log that cannot be written never stops the app.
 - **Format and secrets:** text with timestamp (UTC), level, span (profile) and message. Secrets cannot appear (NFR-SEC-02). The *Log level* setting applies to DriveMount's own crates; other crates log Warn and above at most, as their debug output is not ours to vouch for.
 - **Crash reports:** `crash-<timestamp>.txt` in the same folder, the time in UTC to the millisecond (`crash-2026-11-09T171153.042Z.txt`), so names sort by time; a second report in the same millisecond gets `-1` and so on. It holds the version, the time, the thread, where it panicked and its message, and a backtrace. `last-crash-noticed` beside them holds the newest report's name once a start has told the user of it: the window shows a banner, "DriveMount closed unexpectedly last time…", naming the report, with *Open logs folder*, which opens the folder and puts the banner away. A start in the tray shows the banner whenever the window is next opened; the next start does not show it again.
+
+### 6.5 RAM disk images (M5)
+
+- **Where:** the profile's image folder: `image_dir`, or `%LOCALAPPDATA%\DriveMount\ramdisks\<id>\` when it is empty (OD-8). Not in `%APPDATA%`, so a roaming profile does not copy gigabytes at sign-in.
+- **Files**, named by the profile's id ([ADR-0006](adr/0006-ram-disk-persistence.md)):
+  - `<id>.dmram`, the image: header, tree, file data and a CRC32C trailer;
+  - `<id>.dmram.tmp`, a save in progress, which replaces the image when it is complete; one left by a crash is ignored and overwritten;
+  - `<id>.dmram.bad`, an image that failed its check and was set aside by *Mount empty* (FR-RAM-07);
+  - from M6, `<id>.dmlog`, the change log of continuous mode.
+- **Deleting the profile** deletes all of them (FR-PROF-07), after the question says so, and the default folder if it is then empty. **Changing the folder** moves `<id>.dmram` (and `.bad`) to the new one on Save, and refuses the Save if that fails.
+- **Who can read them:** they are plain files with the folder's permissions, not encrypted (§8).
+- **Uninstall** with *Remove my settings* removes `%LOCALAPPDATA%\DriveMount`, so images in the default folder go with it, and the question says so; images in other folders stay (§9).
 
 ---
 
@@ -944,6 +1034,7 @@ Built with **Slint** (Fluent style, software renderer). Theme: System / Light / 
 - **Status bar:** also counts reconnecting and failed profiles ("· 1 reconnecting · 1 failed", in FR-TRAY-02's words), and says "Nothing mounted" when there is nothing to count.
 - **Reconnecting** shows the drive's letter, as the drive is still there, and its page says "Reconnecting…", with the letter beside its button. The loader does not pulse, as reconnecting can last for hours; *Open in Explorer* is off until it is mounted again.
 - **Unmounting** has no row in the table above: an amber loader, with *Unmount* disabled.
+- **RAM disks** (M5): a muted tag after the name, "RAM · 4 GB" (sizes in binary units, written GB and MB as Explorer does). While its image loads the row reads *Loading… 40%* with *Cancel*; while it saves, *Saving… 40%*, with *Unmount* disabled. A failed save shows E-RAM-SAVE on a drive that stays mounted: the row takes the *Error* icon, keeps its letter and keeps *Unmount* as its button, and the next successful save clears it.
 - **What a row has no room for:** the address, "Y: (Z: was in use)" (FR-MNT-04), an error, and a profile that breaks a rule of §7.3 (its *Mount* is disabled until it is edited). These are on the connection page, and in a tooltip that shows after 0.7 s over the row. An entry of the file that cannot be read (§6.1) has a red warning icon and no button, and can only be deleted.
 - **Mouse:** a click anywhere on a row except its button opens the row's **connection page** (§7.1.1). The right-click menu has *Details*, *Open in Explorer* (when mounted), *Edit…* and *Delete…*.
 - **External rows** (FR-SMB-09, M3; only while FR-SET-09 is on): drives mapped outside DriveMount, shown so the user sees every letter in use, and read only.
@@ -989,7 +1080,7 @@ This page replaces the list inside the main window, as the settings page does. A
 - **Header:** the state icon, the name, under it the state in words only while it is neither mounted nor unmounted ("Connecting…", "Reconnecting…", "Unmounting…", "Failed"; "Mapped outside DriveMount" for an external drive), as the icon already says that, then on the right the drive letter in full size, dimmed while it is not on it as on its row ("Auto" for a profile that asks for none), and the row's primary button. *Open in Explorer* is a button under the details, for a profile or an external drive, only while it is mounted (connected, for an external drive); Ctrl+Enter and the row's right-click menu do the same.
 - **Size:** the settings are at 14 px, one tight line each, and the buttons come right under them. Opening the page grows the window to at least 600 × 680 so that nothing scrolls, as §7.2 does.
 - **Problem:** what happened and what to do (§7.8). It is red for an error, and amber for a moved letter or a profile that needs correcting.
-- **Settings:** read-only. No secret is ever shown. An SMB profile shows Server, User (not with *Current Windows user*), Authentication, Share (the UNC path with the sub-path), Drive and *Mount at start*; its *Reconnecting* state reads "Disconnected (Windows will reconnect)" (§5.9). An NFS profile shows Server, UID / GID, Export, Drive, *Mount at start*, Reconnect, Read-only, Cache, NFS port and Mount port ("Portmapper" when not fixed) and *Reserved port* (M4-05).
+- **Settings:** read-only. No secret is ever shown. An SMB profile shows Server, User (not with *Current Windows user*), Authentication, Share (the UNC path with the sub-path), Drive and *Mount at start*; its *Reconnecting* state reads "Disconnected (Windows will reconnect)" (§5.9). An NFS profile shows Server, UID / GID, Export, Drive, *Mount at start*, Reconnect, Read-only, Cache, NFS port and Mount port ("Portmapper" when not fixed) and *Reserved port* (M4-05). A RAM disk (M5-06) shows Size, Used (while mounted, as "1.2 GB of 4 GB"), Persistence (with the timer), *Last saved* (mode 2: the time, or "Never"), Image folder, Drive, *Shown as* (Local disk or Network drive) and *Mount at start*; in mode 2 a *Save now* button sits with *Open in Explorer* while it is mounted. An E-RAM-IMAGE problem has *Mount empty* beside it.
 - **Edit** opens the Add/Edit page (§7.2) in its place, and Cancel or Save returns to it. **Delete** asks first (FR-PROF-07), and the page closes when the profile is gone.
 - An entry of the file that cannot be read shows why it cannot be read, and offers only *Delete*.
 
@@ -1007,6 +1098,11 @@ A page in the list's place, built like the connection page (§7.1.1): a ← back
 - **v1:** shows SSH fields only.
 - **From M3:** a segmented control **SSH | SMB | NFS** appears at the top, and the fields below change with it. NFS was hidden until M4-05. Switching keeps what was typed in the other protocol's boxes; Name, User, the password, Drive and *Mount when DriveMount starts* are shared, and so are SMB's and NFS's Server box, and SSH's and NFS's *Advanced* flags and Cache.
 - **NFS fields (M4-05, FR-NFS-01):** Server (`server:/export` or an `nfs://` URL pasted into it is split, §7.3), Export, UID and GID on one line with the AUTH_SYS note under them (§8.4), short enough for one line, as the card counts a wrapped note as one line: "The server trusts these IDs; its export list (by IP) keeps others out.", then Drive and *Mount when DriveMount starts*. *Advanced* holds NFS port and Mount port (empty asks the portmapper, the placeholder says "Portmapper"), *Use reserved source port*, *Reconnect automatically*, *Read-only* and Cache (s). There is no NFS version: v3 is the only one. No user, password or *Remember*: AUTH_SYS has no secret. *Test connection* asks the portmapper (unless both ports are fixed), MOUNTs the export and sends FSINFO, so it meets E-NFS-ACCESS as a mount would.
+- **RAM disk (M5-06, FR-RAM-01):** *RAM disk* is a fourth choice in the segmented control. Its fields: Name; Size, a number with an MB / GB choice beside it, and under it this PC's memory ("This PC has 64 GB") and, above 50%, the warning of §7.3; Persistence, a drop-down of *None*, *Save on unmount* and *Save on unmount and every N minutes* (a minutes box appears with the last, 30 to start with); under it the loss warning below; Image folder, a box whose placeholder shows the default folder, with *Browse…*; Drive; *Mount when DriveMount starts*. *Advanced* holds *Show as network drive*, with the note "For programs that need a real path; a local disk cannot give one." There is no host, login, *Test connection*, *Reconnect* or *Read-only*. Name, Drive and *Mount when DriveMount starts* are shared with the other protocols.
+- **The loss warning** under Persistence (OD-9), amber, changes with the choice:
+  - *None:* "Everything on this drive is lost when it is unmounted, when DriveMount quits and when Windows restarts."
+  - *Save on unmount* (with or without the timer): "Changes since the last save are lost if DriveMount or Windows stops without unmounting: a crash, a power cut or a forced shutdown." With the timer it adds: "Saved every 30 minutes."
+  - **Acknowledging it:** Save on a new profile in *None*, or in *Save on unmount* without the timer, or a change of an existing one to either, asks once, with the warning's text: "Create RAM disk R:?" [*Create*] [*Cancel*] (for a change, "Save changes to R:?" [*Save*]). Other edits do not ask again.
 - **SMB fields (M3):** Server (a UNC path or `smb://` URL pasted into it is split, §7.3), Share, Sub-path with the note "Windows maps the whole share on the drive letter; Explorer opens at this folder.", Auth (*Password*, *Ask each time*, *Current Windows user*), then User and Domain (not with *Current Windows user*), the password and *Remember password* (with *Password*), Drive, and *Mount when DriveMount starts*. There is no *Advanced*: Windows reconnects a share whatever `auto_reconnect` says (§5.9), and maps it as the server allows, with no read-only mapping, so *Reconnect* and *Read-only* are not shown and keep what the file has. *Test connection* connects to the share without a drive letter, checks that the sub-path is a folder, and disconnects (§5.9).
 
 ```
@@ -1081,6 +1177,19 @@ A page in the list's place, built like the connection page (§7.1.1): a ← back
 - Drive, Name and the flags have the same rules as for SSH.
 - **Export paste:** `server:/export` pasted into the Server box (as `mount` and `showmount -e` write it, `[ipv6]:/export` too) fills Server and Export; `nfs://server[:port]/export` (RFC 2224) also fills NFS port, with `%XX` decoded. All or nothing, as for the other pastes: another scheme, a user, no export, or any part that breaks its rule leaves the text in the Server box.
 
+**RAM disk fields (FR-RAM, M5-04).**
+
+| Field | Rule | Message |
+|---|---|---|
+| Size | A whole number of MB or GB; from 16 MB to 80% of this PC's physical memory, rounded down to a whole MB. A warning only above 50%. When the disk has an image, not below what the image holds (FR-RAM-11) | "Size must be 16 MB to {max}" / warning: "More than half of this PC's memory ({ram}). Other programs may run short, and Windows may move the disk's contents to the page file." / "The saved image holds {used}: choose at least that much" |
+| Persistence | *None* or *Save on unmount*; *Continuous* only from M6 | "Continuous saving needs a newer DriveMount" (a file from a newer version) |
+| Every (minutes) | Only with the timer: 5–1440 | "Save every 5 to 1440 minutes" |
+| Image folder | Empty (the default), or an absolute path to a folder that exists and can be written (Save tries a file in it), not on a drive letter any DriveMount profile holds or prefers, and not under `\\drivemount\` (FR-RAM-08). Relative paths and `\\?\` forms are refused | "Choose a folder by its full path" / "This folder does not exist" / "This folder cannot be written" / "Choose a folder that is not on a DriveMount drive" |
+
+- Drive, Name and *Mount when DriveMount starts* have the same rules as for SSH.
+- **Units:** MB and GB are MiB and GiB, as Windows means them; `size_mib` holds MiB.
+- **Physical memory** is `GlobalMemoryStatusEx`'s `ullTotalPhys`, read when the form opens and when a profile is mounted.
+
 **Paste (FR-PROF-05).** Besides `[user@]host[:port][/path]` and `sftp://` before it, the form the main window shows is understood: `user@host:/path`, `user@host:~`, `user@host:C:/data`. So are `[::1]:22`, a bare `::1`, and a user with a domain (`me@corp.example@host`).
 - In a URL, `%XX` is decoded. `/~` and `/~/…` after a host mean home, in both forms.
 - A password (`user:secret@host`) is dropped, and goes in no field.
@@ -1123,6 +1232,14 @@ An error dialog (no trust button) titled **"Server key has changed: connection r
 
 Buttons: *Open file location*, *Close*.
 
+#### 7.4.4 RAM disk questions (M5)
+
+In the window, like the delete question, with focus on *Cancel*:
+- **Unmounting a mode *None* disk that holds data** (FR-RAM-04): "The contents of R: will be lost. Unmount anyway?" [*Unmount*] [*Cancel*]. An empty disk, or one in mode 2, unmounts without asking.
+- ***Unmount all***, when it includes such disks: "Unmount N drives? The contents of R: and S: will be lost." [*Unmount all*] [*Cancel*]. **Quit** adds the same sentence to its question (FR-APP-04).
+- **Deleting a RAM disk profile:** the delete question adds "Its contents will be lost." when it is mounted with data in mode *None*, and "Its saved image will be deleted." when it has an image (FR-PROF-07).
+- **An unmount whose save failed** (FR-RAM-06): "R: could not be saved: {reason}. Unmount anyway and lose the changes since 14:02?" ("…all its changes" when it was never saved) [*Unmount anyway*] [*Cancel*]. *Cancel* leaves it mounted, with E-RAM-SAVE on the row.
+
 ### 7.5 Settings page
 
 This page replaces the list area inside the main window; a ← back arrow returns to the list. It holds the items in §3.8, one per row; the log level row has *Open logs folder*. About is on the information page (§7.5.1). Changes apply immediately. Only "Start with Windows" touches the registry.
@@ -1131,7 +1248,7 @@ This page replaces the list area inside the main window; a ← back arrow return
 - **Start with Windows** writes or removes the Run value before the file is saved. If the registry refuses, the box goes back to off and a banner says why. If the file then cannot be saved, the Run value is put back. At start, with the setting on, the value is written again, as the exe may have moved. With it off, a value that starts this very exe (as the installer's *Start with Windows* writes it) turns the setting on, so the page shows what Windows will do; any other value is left alone.
 - **A failed save** shows a banner, and the page goes back to what is in use.
 - **Read-only file:** the controls are disabled; the banner above says why.
-- **WinFsp line** (FR-SET-07): "WinFsp 2.1.25156 installed"; too old: "WinFsp 2.0.x is installed, but 2.1 or later is required to mount SSH and NFS drives"; missing: the banner's text. The last two have *Download WinFsp*.
+- **WinFsp line** (FR-SET-07): "WinFsp 2.1.25156 installed"; too old: "WinFsp 2.0.x is installed, but 2.1 or later is required to mount SSH, NFS and RAM drives"; missing: the banner's text. The last two have *Download WinFsp*.
 
 ### 7.5.1 Information page
 
@@ -1157,7 +1274,7 @@ The toolbar's ⓘ button, left of Settings, or F1 opens this page in place of th
 
 - **Icon** (FR-TRAY-01): the app icon (a drive on a network), grey when idle and grey-blue otherwise, with a badge: a green tick (*mounted*), an amber ring (*reconnecting*), a red "!" (*error*). Error outranks reconnecting, which outranks mounted. Each is an `.ico` at 16, 20, 24 and 32 px, drawn by `scripts/make-tray-icons.py`; the size nearest the system's small-icon size is used.
 - **Tooltip** (FR-TRAY-02): "DriveMount: " and the status bar's counts joined by commas, or "DriveMount" alone when there is nothing to count.
-- **Profiles:** in the list's order, with the letter the row shows. A check mark when *Mounted* or *Reconnecting*. On the right: *Connecting…*, *Reconnecting…*, *Unmounting…* or *Failed*. Choosing one does what the row's button does (mount, retry, cancel or unmount), and is greyed when that button is. Unreadable entries are not listed.
+- **Profiles:** in the list's order, with the letter the row shows. A check mark when *Mounted* or *Reconnecting*. On the right: *Connecting…*, *Reconnecting…*, *Unmounting…* or *Failed*; for a RAM disk, *Loading…* and *Saving…*. Choosing one does what the row's button does (mount, retry, cancel or unmount), and is greyed when that button is. Unreadable entries are not listed.
 - **Unmount all** is greyed when nothing is up. **Open DriveMount** is the default item, in bold.
 - **Clicks:** a left click, or Enter on the icon, hides a window that is on screen, and shows and focuses one that is hidden or minimized (FR-TRAY-03). A double click counts once. The right button, or the menu key, opens the menu.
 - **No icon in the tray:** the window cannot be got back once hidden, so until the shell takes the icon × quits and Esc minimizes, whatever `close_to_tray` says.
@@ -1201,6 +1318,9 @@ The toolbar's ⓘ button, left of Settings, or F1 opens this page in place of th
 | E-SMB-1219 (M3) | "Windows is already connected to {server} as a different user." When the app finds the other connection (§5.9): "Windows is already connected to {server} as {user}, on {L}:." or "…as {user}, without a drive letter." | "Disconnect the other connection, or use the server's IP address in this connection." With a letter that is not the app's: "Disconnect {L}: in Explorer, or use the server's IP address in this connection." |
 | E-SMB-SHARE-NOT-FOUND (M3) | "Share {share} not found on {server}." | |
 | E-NFS-ACCESS (M4) | "The NFS server refused access to {export}." | "Check the export path, that this PC's IP address is allowed in the export list, and the UID/GID. If the export has the `secure` option, *Use reserved source port* must be on." |
+| E-RAM-FULL (M5) | "The image of {L}: needs {used}, more than its size of {size}." | "Edit the RAM disk and make it larger." Shown when an image does not fit (FR-RAM-07). A disk that fills while mounted shows nothing: programs are told *disk full*, and the page's *Used* shows it |
+| E-RAM-IMAGE (M5) | "The saved image of {L}: is damaged." Or: "The saved image of {L}: was made by a newer DriveMount." Or: "The image folder {folder} is not available." | Damaged or newer: "The file is kept. *Mount empty* sets it aside as {id}.dmram.bad and mounts an empty disk." with a *Mount empty* button. Folder: "Connect the disk it is on, or edit the RAM disk and choose another folder." |
+| E-RAM-SAVE (M5) | "{L}: could not be saved: {reason}." ({reason} is Windows' text: the disk is full, access is denied, the folder is gone) | "The image from {time} is kept. Free some space on {disk}, or choose another image folder." ("No earlier image is kept." when there was none) |
 | E-INTERNAL | "Unexpected error." | "See the log for details." with an Open logs button |
 
 ---
@@ -1217,6 +1337,7 @@ The toolbar's ⓘ button, left of Settings, or F1 opens this page in place of th
   - No external processes are started with credentials. SMB uses the API (FR-SMB-03).
   - Crash reports contain a backtrace and the app version only; no memory dump and no config.
 - **SSH algorithms.** russh's secure defaults; `ssh-rsa` (SHA-1) signatures are disabled, for host keys here and for login keys in M1-08b. An RSA key on file is still used, through `rsa-sha2-512` or `rsa-sha2-256`. A server that only offers legacy algorithms fails with a clear message (E-ALGORITHMS). The `rsa` crate's timing advisory is accepted for a client: [ADR-0004](adr/0004-rustsec-2023-0071.md).
+- **RAM disks (M5).** A RAM disk's files are in the process's memory, which Windows may page to the page file (FR-RAM-10). Its images are plain files, not encrypted, readable by whoever can read the image folder: in the default folder, the user, administrators and the system (§6.5). The user guide says both. The drive has the same fixed security descriptor as the others (§5.8), and as a local disk its letter is in the user's logon session only.
 - **NFS caveat.** AUTH_SYS trusts the UID/GID the client sends, so NFSv3 security is enforced by the server's export list (client IP). The NFS profile dialog says this in one line.
 
 ---
@@ -1233,7 +1354,7 @@ The toolbar's ⓘ button, left of Settings, or F1 opens this page in place of th
   - A Start-menu shortcut for all users, with the AppUserModelID `DriveMount`.
   - *Start with Windows*: `STARTWITHWINDOWS=1` writes the HKCU Run value of §7.5 for the installing user. Without the property, a Run value that already starts the installed exe is kept through an upgrade.
   - A newer MSI replaces an older one (major upgrade); Windows Installer's Restart Manager closes a running app first, which unmounts its drives (FR-APP-05).
-  - **Uninstall** runs `drivemount.exe --uninstall` as the user, just before the files go (not in an upgrade). It removes the toast keys below and the Run value if it starts this exe (a portable copy's stays). Then *Remove my settings*: `%APPDATA%\DriveMount`, `%LOCALAPPDATA%\DriveMount` and every `DriveMount:` entry in Credential Manager; `~\.ssh\known_hosts` stays, as it is OpenSSH's file too. `REMOVESETTINGS=1` or `0` on `msiexec`'s command line decides; without it, the user is asked (*No* is the default) if the MSI shows its full or reduced UI or the setup exe its full UI, and settings are kept in a quiet uninstall. A checkbox in the MSI's own dialogs was not used: uninstalling from Settings shows none.
+  - **Uninstall** runs `drivemount.exe --uninstall` as the user, just before the files go (not in an upgrade). It removes the toast keys below and the Run value if it starts this exe (a portable copy's stays). Then *Remove my settings*: `%APPDATA%\DriveMount`, `%LOCALAPPDATA%\DriveMount` and every `DriveMount:` entry in Credential Manager; `~\.ssh\known_hosts` stays, as it is OpenSSH's file too. From M5 that includes RAM disk images in the default folder, and the question says so; images in folders the user chose stay (§6.5). `REMOVESETTINGS=1` or `0` on `msiexec`'s command line decides; without it, the user is asked (*No* is the default) if the MSI shows its full or reduced UI or the setup exe its full UI, and settings are kept in a quiet uninstall. A checkbox in the MSI's own dialogs was not used: uninstalling from Settings shows none.
 - **Setup exe (OD-5):** looks up `InstallDir` under `HKLM\SOFTWARE\WOW6432Node\WinFsp` and the version of `bin\winfsp-x64.dll` in it. If WinFsp is missing or older than 2.1, it installs the official, **unmodified** WinFsp MSI it carries (allowed by WinFsp's FLOSS exception, ADR-0003); otherwise WinFsp is left as it is. WinFsp is permanent: uninstalling DriveMount leaves it, as other programs may use it. Its window has a *Start with Windows* box, ticked when this user's Run value is there, and passes it to the MSI. No licence to accept: the GPL asks for none.
 - **Toast registration:** at start, the app writes `HKCU\Software\Classes\AppUserModelId\DriveMount` with a `DisplayName` and a `CustomActivator` (a CLSID), and `HKCU\Software\Classes\CLSID\{F458B6D8-450A-4371-8114-627B7E93EBBC}\LocalServer32` = `"<exe>"`. Spike M0-3 showed the AUMID key is what makes toasts appear; a shortcut with an AUMID alone did not. The CLSID is what a click in Action Center starts or calls (§5.3). Both are rewritten at every start, as the exe may have moved. The uninstaller removes them for the user who uninstalls; the portable zip leaves them behind, as it has no uninstaller.
 - **Portable:** a zip with `drivemount.exe`. It needs WinFsp installed separately.
@@ -1256,6 +1377,7 @@ The toolbar's ⓘ button, left of Settings, or F1 opens this page in place of th
 - Name mapping round-trips (all invalid characters, trailing dot or space); case-insensitive fallback with ambiguous names.
 - Error mapping tables (§5.8).
 - Known-hosts parser: plain, hashed, `[host]:port`, `@revoked`, appending.
+- *(M5)* `RamFs`: the contract suite (`contract::run_all`), the size limit (just under, exactly at and over), memory for small files, case-insensitive names, and a snapshot taken during concurrent writes staying consistent. Images: round-trips (empty disk, deep tree, sparse and large files, odd names), a corrupt, a truncated and an over-sized image, a newer version. The RAM profile's rules (§7.3), its config round-trip, and the save triggers and prompts in the engine.
 
 ### 10.2 Backend integration tests (Linux CI, Docker)
 
@@ -1281,6 +1403,7 @@ The generic part is `drivemount_vfs::contract` (feature `testing`): everything d
   - scripted Explorer-like operations through Win32 `CopyFileEx`, `MoveFileEx`, `FindFirstFile` and `ReplaceFile`;
   - NEO regression cases: write → close → reopen → hash; a new file visible in the next listing; a host-key prompt for an unknown server; no drive left after the process is killed.
 - Crash test: kill `drivemount.exe` with a mount active, then check with `GetLogicalDrives` that the letter is gone (NFR-REL-04).
+- *(M5)* RAM drives through the manager and the real factory (`apps/drivemount/tests/ram_drive.rs`), as a local disk and as a network drive: `fsx` 100,000 operations, and on a mode 2 drive with an unmount and mount every 10,000; `winfsp-tests` with the RAM file system and its own exclusions; 100,000 1 KiB files created in one folder at a steady rate; a kill in the middle of a save still loading the previous image; the working set falling back after an unmount.
 - *(M3)* SMB mappings through the runner's own Windows server: `scripts/smb-test-share.ps1` makes a share and two local users (administrator rights), and `crates/drivemount-smb/tests/local_share.rs` maps it at `\127.0.0.1`, `\localhost` and the computer's name: mount and unmount, *Current Windows user*, E-AUTH, E-SMB-SHARE-NOT-FOUND, *Test connection*, E-SMB-1219, open files and a forced unmount. Samba and outages stay on the development machine (`tests/samba.rs`), as WSL2 does not run on the runner.
 
 ### 10.4 Manual and lab test matrix (before each release)
@@ -1299,12 +1422,14 @@ Scenarios:
 - host key change;
 - drive letter taken by a USB stick;
 - sign-out with mounts;
+- *(M5)* sign-out, restart and a forced shutdown with a 2 GiB mode 2 RAM disk holding files, with and without the timer (H-15);
 - 4 h soak (NFR-REL-06).
 
 ### 10.5 Performance tests
 
 - **Comparison tooling:** `fsbench-x64.exe` (WinFsp) and `robocopy` / `fio` on Windows against the §4.1 environment, compared with OpenSSH `sftp`/`scp` on the same link.
 - **Micro-benchmarks:** criterion benchmarks for the VFS caches and name mapping.
+- *(M5)* `docs/perf/ram-v1.md`: a RAM drive against an NVMe folder for sequential 1 MiB, random 4 KiB, and creating 100,000 small files; image save and load times for 1, 4 and 8 GiB.
 - **Recording:** start time, working set and exe size are recorded on every release build, and a regression of more than 10% fails the build.
 
 ---
@@ -1319,7 +1444,9 @@ All implementation work is done by an AI coding agent. Tasks, human checkpoints 
 | **M1 Core mount** | Workspace, drivemount-core, drivemount-vfs, drivemount-sftp, drivemount-winfsp, main window, profile dialog, prompts, Credential Manager, known hosts | Mount an SFTP profile from the UI; NFR-REL-01/02 pass; FR-PROF, FR-SSH and FR-MNT acceptance criteria pass |
 | **M2 SSH completion** | Reconnect (FR-REC), tray, notifications, settings, lifecycle (FR-APP), MSI, user guide. No release | All v1-scope requirements' acceptance criteria pass; NFR-PERF budgets met; 4 h soak passes |
 | **M3 SMB** | drivemount-smb, SMB form fields, E-SMB errors | FR-SMB acceptance criteria pass on Windows 10 Home and 11 Pro against Samba and Windows Server. Release **0.2.0, unsigned** |
-| **M4 NFS** | drivemount-nfs (NFSv3), NFS form fields | FR-NFS acceptance criteria pass against knfsd, Synology and TrueNAS on Windows 10 Home. Release **1.0.0, signed** (M2-11) |
+| **M4 NFS** | drivemount-nfs (NFSv3), NFS form fields | FR-NFS acceptance criteria pass against knfsd, Synology and TrueNAS on Windows 10 Home. Release **0.3.0, unsigned**; **1.0.0, signed** (M2-11, M4-07) once H-10 is done, with the RAM disks of M5 and M6 (OD-6) |
+| **M5 RAM disk** | drivemount-ram (`RamFs`, images), RAM profile, backend and form; persistence *None* and *Save on unmount* ([RAMDISK_PLAN.md](RAMDISK_PLAN.md) §3) | FR-RAM acceptance criteria pass; H-15 (sign-out and restart with a mode 2 disk). Release **0.4.0, unsigned** |
+| **M6 Continuous** | Persistence *Continuous*: a change log beside the image, group commit, checkpoints, recovery (ADR-0006, M6-01 addendum) | A crash harness recovers 200 times what was flushed. Release **0.4.x, unsigned** |
 
 **Later (only on request):**
 - NFSv4.1;
@@ -1345,6 +1472,10 @@ All implementation work is done by an AI coding agent. Tasks, human checkpoints 
 | A dependency with a GPLv3-incompatible licence (e.g. `GPL-2.0-only`, proprietary) is added | Low / Medium | `cargo deny` allow-list in CI (NFR-LIC-05). Licence model itself is decided (ADR-0003). |
 | NFS crates are young (no NFSv4, no Kerberos) | Medium / Medium | M4 is NFSv3 only, isolated behind `RemoteFs`. Fallback: our own ONC-RPC/NFSv3 client (a well-documented protocol). |
 | SMB error 1219 confuses users | High / Low | A clear message (E-SMB-1219). Later: a pure-Rust SMB fallback. |
+| Windows pages a RAM disk out under memory pressure | Low / Medium | Spike M5-01: an idle 16 GiB stayed resident with 0.6 GiB available for 2 minutes. No locking (OD-10); the 50% warning and 80% limit; the user guide says so |
+| A RAM disk as a local disk breaks programs that canonicalise paths | Medium / Medium | *Show as network drive* under *Advanced* (OD-7, FR-RAM-09); the user guide names the limits and when to switch |
+| A large mode 2 save does not fit in the time Windows gives at shutdown, and the user forces it | Medium / Medium | Shutdown is held up with its reason (OD-9); the previous image stays; the creation warning and the timer; continuous mode (M6) for large disks |
+| A user believes a mode *None* or mode 2 disk keeps everything | Medium / High | The loss warning in the form and its acknowledgement, and the questions of §7.4.4 (OD-9) |
 
 ### 12.2 Open decisions
 
@@ -1355,6 +1486,7 @@ All implementation work is done by an AI coding agent. Tasks, human checkpoints 
 | OD-3 | Code-signing certificate (OV/EV or Azure Trusted Signing) | Before M2 | ✅ **SignPath** (owner, 2026-11-14): SignPath Foundation's free signing for open source; the certificate is SignPath Foundation's, which Windows shows as the publisher. The release workflow sends the files to SignPath (§9, M2-11) |
 | OD-4 | Write-behind on or off | End of M0 | ✅ **On**, 4 MiB bound (spike M0-2, §5.6) |
 | OD-5 | Bundle WinFsp MSI in our installer, or link to download | Before M2 | ✅ **Bundled** (owner, 2026-11-13): the setup exe, a WiX Burn bundle, installs the unmodified WinFsp MSI when WinFsp is missing or older than 2.1 (§9). WinFsp's FLOSS exception allows it for FLOSS apps that show the attribution (ADR-0003) |
+| OD-6 to OD-12 | RAM disks: when, how they show, where images go, shutdown, size and paging, continuous defaults, a bad image | M5 | ✅ **Decided** (owner, 2026-12-11; OD-7 again and OD-10 confirmed on 2026-12-12 after spike M5-01). The table is in [RAMDISK_PLAN.md](RAMDISK_PLAN.md) §2; this document carries them in §1.2, FR-RAM, FR-APP-04/05, §5.11 and §6.5 |
 
 ---
 
