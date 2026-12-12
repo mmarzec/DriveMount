@@ -1,0 +1,27 @@
+# Copy of crates/drivemount-winfsp (commit d0ebc05) for spike M5-01. Only change: an empty
+# `VolumeConfig::slug` mounts without a volume prefix, i.e. as a local disk.
+[package]
+name = "drivemount-winfsp"
+version = "0.0.0"
+edition = "2024"
+publish = false
+license = "GPL-3.0-or-later"
+
+[dependencies]
+drivemount-vfs = { path = "../../../crates/drivemount-vfs" }
+drivemount-win = { path = "../../../crates/drivemount-win" }
+futures = "=0.3.34"
+tokio = { version = "=1.54.1", features = ["rt-multi-thread", "net", "time", "sync", "macros"] }
+tracing = "=0.1.44"
+windows = { version = "=0.61.3", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Threading",
+] }
+winfsp = { version = "=0.13.2", default-features = false, features = ["system", "delayload"] }
+winfsp-sys = "=0.12.1"
+
+[build-dependencies]
+winfsp = { version = "=0.13.2", default-features = false, features = ["system", "delayload"] }

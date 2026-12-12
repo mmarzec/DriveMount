@@ -2,6 +2,18 @@
 
 Notes for the next session: decisions, open issues and anything half-done. Newest first.
 
+## 2026-12-12: M5-01 spike (RAM disk)
+
+**Status: report written, not committed; M5-01 not ticked.** [spikes/m5-01-ram.md](spikes/m5-01-ram.md); code in `spikes/m5-01-ram/` (a copy of `drivemount-winfsp` with an optional prefix, `MemFs` with per-file locks, benchmarks, paging and save tools).
+
+- **OD-7 goes back to the owner.** A local disk mounts unelevated (Fixed, "RAM spike (R:)", TEMP works for cargo, msiexec and the WiX bundle, a kill removes the letter in 163 ms). But it has no volume GUID: `GetFinalPathNameByHandleW` (DOS names) fails with 1005, so Rust's `canonicalize` and strict `realpath` fail and cargo warns; the mount manager (`\\.\R:`) needs admin (0xC0000022). Closing a written file costs ~1.1 ms against 85 µs as a network drive (likely Defender), so small files are ~3× slower. Recommendation in the report: local disk by default, *Show as network drive* under Advanced.
+- **Speed:** one lock and per-file locks are equal (keep one lock). `CachedFs`'s name indexes (20,000 names in all) make big folders quadratic: 100,000 files never finished. With WinFsp's kernel cache (`FileInfoTimeout` = `INFINITE`) random I/O is 6× faster, close to NTFS; without it the RAM disk is slower than the NVMe disk. M5-03/M5-05: `RamFs` resolves names itself, no `CachedFs`, kernel cache on.
+- **Paging (owner freed the PC):** with 34 GiB of pressure leaving 0.6 GiB available for 2 minutes, an idle 16 GiB RAM disk stayed 100% resident, unlocked and locked alike; Windows trimmed other processes. Harder pressure would have needed the commit limit raised, so it was not tried. `VirtualLock` works unelevated after `SetProcessWorkingSetSize`. Recommendation for OD-10: no locking.
+- **Saving:** 8 GiB in ~4 s on NVMe, ~390 MiB/s on SATA (1.5 GiB fits the 4 s sign-out budget there).
+- **Gotcha:** a process that writes to its own WinFsp drive cannot be killed; R: from the spike's first run stayed registered to a terminating process, and every new Windows PowerShell hangs at "InitializeDefaultDrives" until it goes (a reboot clears it). Image folders must not be on DriveMount's own drives.
+- **Left behind:** empty folders `C:\m5bench` and `D:\m5-01-save`.
+- **Next:** the owner decides OD-7 and confirms OD-10; then M5-02.
+
 ## 2026-12-11: RAM disk plan (M5, M6)
 
 **Status: planned, nothing built. Not committed.** [RAMDISK_PLAN.md](RAMDISK_PLAN.md) adds RAM disks with three persistence modes: none and save-on-unmount (with an optional timer) in M5, continuous in M6.
