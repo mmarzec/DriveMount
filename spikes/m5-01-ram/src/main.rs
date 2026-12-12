@@ -117,6 +117,8 @@ enum Lock {
     Global,
     /// `ShardFs`: the tree under a `RwLock`, data under each file's own lock.
     PerFile,
+    /// `RamFs` from `crates/drivemount-ram` (M5-03), with room for the benchmark's files.
+    Ram,
 }
 
 impl Lock {
@@ -124,7 +126,8 @@ impl Lock {
         match text.unwrap_or("global") {
             "global" => Ok(Self::Global),
             "file" => Ok(Self::PerFile),
-            other => bail!("--lock global|file, not {other}"),
+            "ram" => Ok(Self::Ram),
+            other => bail!("--lock global|file|ram, not {other}"),
         }
     }
 
@@ -139,6 +142,7 @@ impl Lock {
         match self {
             Self::Global => Arc::new(MemFs::with_capabilities(capabilities)),
             Self::PerFile => Arc::new(shardfs::ShardFs::with_capabilities(capabilities)),
+            Self::Ram => Arc::new(drivemount_ram::RamFs::new(32 << 30)),
         }
     }
 }

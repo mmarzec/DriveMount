@@ -145,6 +145,23 @@ One row per requirement in [SPECIFICATION.md](SPECIFICATION.md). Tasks are in [I
 | FR-NFS-04 | M4-01 … M4-06 | `a_copy_runs_across_a_server_restart` (`crates/drivemount-nfs/tests/connector.rs`, needs S-03: stops knfsd for 10 s; also CI's `nfs` job on Linux); `the_same_file_system_coming_back_keeps_its_handles` (`crates/drivemount-vfs/tests/session.rs`) | 1.0.0 pre-release: automated on knfsd; owner matrix (H-13) on Windows 10 Home against Ubuntu 26.04 knfsd, 2026-11-18. Synology and TrueNAS not tried |
 | FR-NFS-05 | M4-01 … M4-06 | `an_export_that_does_not_list_this_pc_is_e_nfs_access`, `a_missing_export_is_e_nfs_access` (`crates/drivemount-nfs/tests/connector.rs`, needs S-03; also CI's `nfs` job on Linux); the text in `apps/drivemount/src/ui/errors.rs` | 1.0.0 pre-release: automated on knfsd; owner matrix (H-13) on Windows 10 Home against Ubuntu 26.04 knfsd, 2026-11-18. Synology and TrueNAS not tried |
 
+## RAM disks
+
+| Requirement | Tasks | Test | Verified in |
+|---|---|---|---|
+| FR-RAM-01 | M5-04, M5-06 | – | – |
+| FR-RAM-02 | M5-03, M5-04, M5-06 | The limit in `RamFs` (M5-03): `writes_just_under_exactly_at_and_past_the_limit`, `a_write_that_does_not_fit_writes_nothing`, `creating_counts_the_entry_and_its_name`, `a_rename_needs_room_only_for_a_longer_name`, `statfs_reports_the_limit_and_what_is_used` and the rest of `crates/drivemount-ram/tests/limit.rs`; what it counts against the heap: `crates/drivemount-ram/tests/memory.rs`; the accounting after random calls: `ramfs_behaves_as_memfs_does` (`tests/model.rs`). Explorer's free space and the 81% rule: M5-04 to M5-06 | – |
+| FR-RAM-03 | M5-04, M5-06 | – | – |
+| FR-RAM-04 | M5-05, M5-06 | – | – |
+| FR-RAM-05 | M5-03, M5-07, M5-08 | The change counter and snapshots in `RamFs` (M5-03): `the_change_counter_counts_changes_only`, `snapshots_taken_during_writes_are_consistent_and_stay_so` (`crates/drivemount-ram/tests/snapshot.rs`). Saving: M5-07, M5-08 | – |
+| FR-RAM-06 | M5-08 | – | – |
+| FR-RAM-07 | M5-07 | – | – |
+| FR-RAM-08 | M5-04, M5-06 | – | – |
+| FR-RAM-09 | M5-05 | – | – |
+| FR-RAM-10 | M5-03, M5-05 | Ordinary heap, nothing locked, all of it given back when the `RamFs` goes: `removing_everything_gives_the_memory_back` (`crates/drivemount-ram/tests/memory.rs`). The working set after an unmount: M5-05 | – |
+| FR-RAM-11 | M5-04 | – | – |
+| FR-RAM-12 | M5-05 | – | – |
+
 ## Performance
 
 | Requirement | Tasks | Test | Verified in |

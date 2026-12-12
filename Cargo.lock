@@ -1416,6 +1416,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "drivemount-ram"
+version = "0.3.0"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "drivemount-vfs",
+ "proptest",
+ "tokio",
+]
+
+[[package]]
 name = "drivemount-sftp"
 version = "0.3.0"
 dependencies = [
