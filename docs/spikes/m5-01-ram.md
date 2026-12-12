@@ -154,14 +154,16 @@ The plan's test of 100,000 files never finished: with 8 threads in 8 folders, cr
 1. **Local disk** (as decided). Shows as "RAM spike (R:)", Local Disk; programs that want a local drive accept it. But programs that canonicalise paths fail or warn (Rust's `canonicalize`, cargo's warning, strict `realpath`, likely Node's `realpath.native`), there is no Recycle Bin, and creating small files is about 3× slower (likely Defender).
 2. **Network drive**, like the others. Canonical paths work (`\\?\UNC\drivemount\…`) and small files are faster; Explorer names it from `_LabelFromReg` as for SFTP. Programs that refuse network drives refuse it, which was the reason for OD-7.
 
-Recommendation: keep the local disk as the default, document the canonicalisation limit, and offer *Show as network drive* under *Advanced*, since the code is the same apart from the prefix. The owner decides.
+Recommendation: keep the local disk as the default, document the canonicalisation limit, and offer *Show as network drive* under *Advanced*, since the code is the same apart from the prefix.
+
+**Owner's decisions, 2026-12-12:** OD-7 as recommended (local disk by default, *Show as network drive* under *Advanced*); OD-10 confirmed (no page locking). The plan's M5-02 to M5-06 and M5-10 carry them.
 
 ## 8. Consequences for the plan and the spec
 
 - **M5-02 (spec):** OD-7's outcome; FR for the image folder not being on a DriveMount drive; FileInfoTimeout for RAM disks differs from §5.8's 1 s; the 4 s sign-out budget against §5's save rates.
 - **M5-03 (`RamFs`):** one lock; case-insensitive lookup in `RamFs` itself; pages from the Rust heap (no locking); the 100,000-file test through the drive.
 - **M5-05 (backend):** no `CachedFs` for RAM disks (the adapter asks the file system for a name); kernel cache on; prefix per OD-7.
-- **OD-10:** recommended: no locking (§4); the owner confirms.
+- **OD-10:** no locking (§4), confirmed by the owner.
 
 ## 9. Data
 
