@@ -100,7 +100,15 @@ impl Pages {
 
     /// Writes `data` at `offset`, which must not overflow. Pages shared with a snapshot are copied
     /// first; the snapshot keeps the old ones.
+    #[cfg(test)]
     pub(crate) fn write(&mut self, offset: u64, data: &[u8]) {
+        self.write_staged(offset, data, &mut Staged::default());
+    }
+
+    /// [`write`](Self::write) with the pages `staged` built for this write beforehand: a page it
+    /// holds replaces the file's page if it covers all of that page's bytes, and the page it
+    /// replaces goes into `staged`, to be freed after the lock.
+    pub(crate) fn write_staged(&mut self, offset: u64, data: &[u8], staged: &mut Staged) {
         let mut position = offset;
         let mut rest = data;
         while !rest.is_empty() {
@@ -117,7 +125,13 @@ impl Pages {
                     .entry(index)
                     .or_insert_with(|| Arc::from([]))
             };
-            if page.len() >= end {
+            if let Some(new) = staged
+                .take(index)
+                .filter(|_| in_page == 0 && page.len() <= count)
+            {
+                self.bytes += (count - page.len()) as u64;
+                staged.keep(std::mem::replace(page, new));
+            } else if page.len() >= end {
                 // In place, unless a snapshot holds the page.
                 Arc::make_mut(page)[in_page..end].copy_from_slice(chunk);
             } else {
@@ -169,6 +183,61 @@ impl Pages {
     pub(crate) fn runs(&self) -> impl Iterator<Item = (u64, &[u8])> {
         self.range(0, u64::MAX)
             .map(|(index, page)| (index * PAGE_SIZE, &page[..]))
+    }
+}
+
+/// Writes shorter than this at the start of a page are copied under the lock; longer ones are
+/// staged.
+const STAGE_FROM: usize = 16 * 1024;
+
+/// The pages of one write, copied before the file system's lock is taken, so that threads writing
+/// big blocks copy (and fault in fresh memory) in parallel and the lock only swaps pointers.
+///
+/// It holds a page for each part of the write that starts a page and is at least [`STAGE_FROM`]
+/// long. After [`Pages::write_staged`] it holds the pages they replaced, which are freed when it is
+/// dropped, after the lock.
+#[derive(Default)]
+pub(crate) struct Staged {
+    /// The index of the page `pages[0]` is for.
+    first: u64,
+    pages: Vec<Option<Arc<[u8]>>>,
+    /// The pages replaced.
+    replaced: Vec<Arc<[u8]>>,
+}
+
+impl Staged {
+    /// The pages of a write of `data` at `offset`, which must not overflow.
+    pub(crate) fn new(offset: u64, data: &[u8]) -> Self {
+        if offset.checked_add(data.len() as u64).is_none() {
+            // The write fails; nothing to stage.
+            return Self::default();
+        }
+        let first = offset / PAGE_SIZE;
+        let mut pages = Vec::new();
+        let mut position = offset;
+        let mut rest = data;
+        while !rest.is_empty() {
+            let in_page = (position % PAGE_SIZE) as usize;
+            let count = rest.len().min(PAGE_SIZE as usize - in_page);
+            let (chunk, after) = rest.split_at(count);
+            pages.push((in_page == 0 && count >= STAGE_FROM).then(|| Arc::from(chunk)));
+            position += count as u64;
+            rest = after;
+        }
+        Self {
+            first,
+            pages,
+            replaced: Vec::new(),
+        }
+    }
+
+    fn take(&mut self, index: u64) -> Option<Arc<[u8]>> {
+        let at = usize::try_from(index.checked_sub(self.first)?).ok()?;
+        self.pages.get_mut(at)?.take()
+    }
+
+    fn keep(&mut self, page: Arc<[u8]>) {
+        self.replaced.push(page);
     }
 }
 
@@ -322,5 +391,52 @@ mod tests {
         pages.truncate(P);
         assert!(pages.rest.is_none(), "dropped with its last page");
         assert_eq!(pages.bytes(), 1000);
+    }
+
+    #[test]
+    fn whole_pages_are_staged_and_swapped_in() {
+        let mut pages = Pages::default();
+        pages.write(0, &vec![1; (3 * P) as usize]);
+        let copy = pages.clone();
+
+        // Page 0's last bytes (not staged: they do not start a page), page 1 whole and the start
+        // of page 2.
+        let offset = P - 100;
+        let data = vec![2; 100 + P as usize + 20_000];
+        let mut staged = Staged::new(offset, &data);
+        let built: Vec<_> = staged.pages.iter().map(Option::is_some).collect();
+        assert_eq!(built, [false, true, true]);
+        let swapped = staged.pages[1].as_ref().unwrap().as_ptr();
+
+        pages.write_staged(offset, &data, &mut staged);
+        assert_eq!(pages.get(1).unwrap().as_ptr(), swapped);
+        // Page 2 held more than the write covers, so it was changed in place instead.
+        assert_eq!(pages.get(2).unwrap().len(), P as usize);
+        assert_eq!(read(&pages, P - 100, 3), [2; 3]);
+        assert_eq!(read(&pages, 2 * P + 19_999, 2), [2, 1]);
+        assert_eq!(pages.bytes(), 3 * P);
+        assert_eq!(
+            staged.replaced.len(),
+            1,
+            "page 1's old copy, freed with `staged`"
+        );
+        assert_eq!(read(&copy, P, 4), [1; 4], "a snapshot keeps the old page");
+
+        // A new page that the staged page covers whole.
+        let mut staged = Staged::new(3 * P, &vec![3; STAGE_FROM]);
+        pages.write_staged(3 * P, &vec![3; STAGE_FROM], &mut staged);
+        assert_eq!(pages.bytes(), 3 * P + STAGE_FROM as u64);
+        assert_eq!(read(&pages, 3 * P, 2), [3; 2]);
+    }
+
+    #[test]
+    fn short_writes_and_writes_past_the_end_stage_nothing() {
+        assert!(
+            Staged::new(0, &[1; STAGE_FROM - 1])
+                .pages
+                .iter()
+                .all(Option::is_none)
+        );
+        assert!(Staged::new(u64::MAX - 10, &[1; 100]).pages.is_empty());
     }
 }

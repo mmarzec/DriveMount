@@ -15,7 +15,7 @@ use drivemount_vfs::{
     Resolved, apply_read_only,
 };
 
-use crate::pages::Pages;
+use crate::pages::{Pages, Staged};
 use crate::snapshot::{Snapshot, SnapshotEntry};
 
 /// What one directory entry costs against the size limit, on top of its name's bytes: the node, its
@@ -85,6 +85,7 @@ impl Hasher for IdHasher {
 ///   per directory, without listing it.
 /// - **One lock** over everything, a reader-writer lock held for one call at most: calls that change
 ///   nothing (reads, `stat`, listings, lookups, snapshots) share it, and the others take it alone.
+///   A write copies the whole pages it covers before taking the lock, so writers copy in parallel.
 ///
 /// Otherwise it behaves as [`MemFs`](drivemount_vfs::MemFs) does, as a POSIX server seen by a
 /// non-root user: names are case-sensitive and any name is allowed, and a handle keeps its file
@@ -548,7 +549,14 @@ impl State {
 
     /// Writes through a handle. The time is read before the lock is taken, and the node looked up
     /// once: this is the call that keeps the lock to itself most often.
-    fn write(&mut self, ino: Ino, offset: u64, data: &[u8], now: SystemTime) -> FsResult<()> {
+    fn write(
+        &mut self,
+        ino: Ino,
+        offset: u64,
+        data: &[u8],
+        staged: &mut Staged,
+        now: SystemTime,
+    ) -> FsResult<()> {
         if data.is_empty() {
             return Ok(());
         }
@@ -564,7 +572,7 @@ impl State {
             .checked_add(file.pages.growth(offset, data.len() as u64))
             .filter(|&used| used <= self.capacity)
             .ok_or(FsError::NoSpace)?;
-        file.pages.write(offset, data);
+        file.pages.write_staged(offset, data, staged);
         file.size = file.size.max(end);
         node.meta.mtime = now;
         self.used = used;
@@ -711,7 +719,8 @@ impl RemoteFs for RamFs {
         let Body::Dir(dir) = &state.node(state.lookup(path)?)?.body else {
             return Err(not_a_directory());
         };
-        dir.entries
+        let mut entries = dir
+            .entries
             .iter()
             .map(|(name, &ino)| {
                 Ok(DirEntry {
@@ -719,7 +728,12 @@ impl RemoteFs for RamFs {
                     attr: state.node(ino)?.attr(),
                 })
             })
-            .collect()
+            .collect::<FsResult<Vec<_>>>()?;
+        drop(state);
+        // In name order, as `MemFs` gives them: WinFsp's directory buffer sorts them again, and
+        // listing through a drive with the kernel cache on was 20% slower when they came in hash order.
+        entries.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+        Ok(entries)
     }
 
     async fn open(&self, path: &RemotePath, mode: OpenMode) -> FsResult<RemoteHandle> {
@@ -750,12 +764,17 @@ impl RemoteFs for RamFs {
 
     async fn write(&self, handle: &RemoteHandle, offset: u64, data: Bytes) -> FsResult<()> {
         let now = SystemTime::now();
+        // Big writes are copied into pages before the lock, so that writers copy in parallel.
+        let mut staged = Staged::new(offset, &data);
         let mut state = self.state_mut();
         let open = state.handle(handle)?;
         if open.access == Access::Read {
             return Err(FsError::PermissionDenied);
         }
-        state.write(open.ino, offset, &data, now)
+        let result = state.write(open.ino, offset, &data, &mut staged, now);
+        // The pages the write replaced are freed after the lock, with `staged`.
+        drop(state);
+        result
     }
 
     async fn flush(&self, handle: &RemoteHandle) -> FsResult<()> {

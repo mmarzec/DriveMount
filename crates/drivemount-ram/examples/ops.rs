@@ -4,7 +4,7 @@
 //! has (plan M5-03: the M5-01 speed numbers hold). Through a drive, each call also pays the trip
 //! from the kernel and the adapter, which this leaves out.
 //!
-//! `cargo run --release -p drivemount-ram --example ops`
+//! `cargo run --release -p drivemount-ram --example ops -- ram` (or `mem` for `MemFs`)
 
 #![allow(clippy::unwrap_used)]
 
@@ -105,6 +105,43 @@ async fn bench(name: &str, fs: Arc<dyn RemoteFs>) {
     for threads in [1, THREADS] {
         let secs = timed(threads, |t| {
             let fs = Arc::clone(&fs);
+            let block = block.clone();
+            async move {
+                let file = path(&format!("/seq{threads}-{t}"));
+                let handle = fs
+                    .open(&file, OpenMode::write(Disposition::CreateNew))
+                    .await
+                    .unwrap();
+                let max = fs.capabilities().max_write as usize;
+                for offset in (0..FILE).step_by(1 << 20) {
+                    for (index, chunk) in block.chunks(max).enumerate() {
+                        fs.write(
+                            &handle,
+                            offset + (index * max) as u64,
+                            block.slice_ref(chunk),
+                        )
+                        .await
+                        .unwrap();
+                    }
+                }
+                fs.close(handle).await.unwrap();
+            }
+        })
+        .await;
+        println!(
+            "  seq write 1 MiB, {threads} thread(s), new files: {:>10.0} MiB/s",
+            (FILE >> 20) as f64 * threads as f64 / secs
+        );
+        for t in 0..threads {
+            fs.remove_file(&path(&format!("/seq{threads}-{t}")))
+                .await
+                .unwrap();
+        }
+    }
+
+    for threads in [1, THREADS] {
+        let secs = timed(threads, |t| {
+            let fs = Arc::clone(&fs);
             async move {
                 let dir = format!("/small{threads}-{t}");
                 fs.mkdir(&path(&dir)).await.unwrap();
@@ -130,6 +167,11 @@ async fn bench(name: &str, fs: Arc<dyn RemoteFs>) {
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 8)]
 async fn main() {
-    bench("MemFs", Arc::new(MemFs::new())).await;
-    bench("RamFs", Arc::new(RamFs::new(8 << 30))).await;
+    // One file system per process: the one run second inherits the first one's freed heap and
+    // runs slower, by up to half on 1 MiB writes.
+    match std::env::args().nth(1).as_deref() {
+        Some("ram") => bench("RamFs", Arc::new(RamFs::new(8 << 30))).await,
+        Some("mem") => bench("MemFs", Arc::new(MemFs::new())).await,
+        _ => eprintln!("ops ram|mem"),
+    }
 }

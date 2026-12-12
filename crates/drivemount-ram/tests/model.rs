@@ -35,7 +35,13 @@ enum Step {
 }
 
 fn offset() -> impl Strategy<Value = u64> {
-    prop_oneof![0..200u64, 65_000..66_000u64, 0..300_000u64]
+    // Page starts too, where big writes swap in pages built before the lock.
+    prop_oneof![
+        0..200u64,
+        65_000..66_000u64,
+        0..300_000u64,
+        (0..5u64).prop_map(|page| page * 65_536)
+    ]
 }
 
 fn step() -> impl Strategy<Value = Step> {
