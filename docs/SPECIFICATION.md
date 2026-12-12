@@ -1445,7 +1445,7 @@ All implementation work is done by an AI coding agent. Tasks, human checkpoints 
 | **M2 SSH completion** | Reconnect (FR-REC), tray, notifications, settings, lifecycle (FR-APP), MSI, user guide. No release | All v1-scope requirements' acceptance criteria pass; NFR-PERF budgets met; 4 h soak passes |
 | **M3 SMB** | drivemount-smb, SMB form fields, E-SMB errors | FR-SMB acceptance criteria pass on Windows 10 Home and 11 Pro against Samba and Windows Server. Release **0.2.0, unsigned** |
 | **M4 NFS** | drivemount-nfs (NFSv3), NFS form fields | FR-NFS acceptance criteria pass against knfsd, Synology and TrueNAS on Windows 10 Home. Release **0.3.0, unsigned**; **1.0.0, signed** (M2-11, M4-07) once H-10 is done, with the RAM disks of M5 and M6 (OD-6) |
-| **M5 RAM disk** | drivemount-ram (`RamFs`, images), RAM profile, backend and form; persistence *None* and *Save on unmount* ([RAMDISK_PLAN.md](RAMDISK_PLAN.md) §3) | FR-RAM acceptance criteria pass; H-15 (sign-out and restart with a mode 2 disk). Release **0.4.0, unsigned** |
+| **M5 RAM disk** | drivemount-ram (`RamFs`, images), RAM profile, backend and form; persistence *None* and *Save on unmount* ([IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md) §8a.3) | FR-RAM acceptance criteria pass; H-15 (sign-out and restart with a mode 2 disk). Release **0.4.0, unsigned** |
 | **M6 Continuous** | Persistence *Continuous*: a change log beside the image, group commit, checkpoints, recovery (ADR-0006, M6-01 addendum) | A crash harness recovers 200 times what was flushed. Release **0.4.x, unsigned** |
 
 **Later (only on request):**
@@ -1486,7 +1486,7 @@ All implementation work is done by an AI coding agent. Tasks, human checkpoints 
 | OD-3 | Code-signing certificate (OV/EV or Azure Trusted Signing) | Before M2 | ✅ **SignPath** (owner, 2026-11-14): SignPath Foundation's free signing for open source; the certificate is SignPath Foundation's, which Windows shows as the publisher. The release workflow sends the files to SignPath (§9, M2-11) |
 | OD-4 | Write-behind on or off | End of M0 | ✅ **On**, 4 MiB bound (spike M0-2, §5.6) |
 | OD-5 | Bundle WinFsp MSI in our installer, or link to download | Before M2 | ✅ **Bundled** (owner, 2026-11-13): the setup exe, a WiX Burn bundle, installs the unmodified WinFsp MSI when WinFsp is missing or older than 2.1 (§9). WinFsp's FLOSS exception allows it for FLOSS apps that show the attribution (ADR-0003) |
-| OD-6 to OD-12 | RAM disks: when, how they show, where images go, shutdown, size and paging, continuous defaults, a bad image | M5 | ✅ **Decided** (owner, 2026-12-11; OD-7 again and OD-10 confirmed on 2026-12-12 after spike M5-01). The table is in [RAMDISK_PLAN.md](RAMDISK_PLAN.md) §2; this document carries them in §1.2, FR-RAM, FR-APP-04/05, §5.11 and §6.5 |
+| OD-6 to OD-12 | RAM disks: when, how they show, where images go, shutdown, size and paging, continuous defaults, a bad image | M5 | ✅ **Decided** (owner, 2026-12-11; OD-7 again and OD-10 confirmed on 2026-12-12 after spike M5-01). The table is in [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md) §8a.2; this document carries them in §1.2, FR-RAM, FR-APP-04/05, §5.11 and §6.5 |
 
 ---
 

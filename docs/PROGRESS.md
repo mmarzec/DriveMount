@@ -18,7 +18,8 @@ Notes for the next session: decisions, open issues and anything half-done. Newes
   - `MountBackend` gains `save_now` and `ram_status`, and `unmount` may refuse with `SaveFailed` (as SMB's `FilesOpen`); `unmount_forced` still tries the save;
   - the timer starts at 30 minutes in the form.
 - **For M5-06:** the WinFsp banner and settings line now say "SSH, NFS and RAM drives" (`main_window.slint`, `settings_page.slint`, `ui/tests.rs`, USER_GUIDE).
-- **Next:** fold RAMDISK_PLAN into IMPLEMENTATION_PLAN as §8a, then M5-03 and M5-04 (they can run in parallel).
+- **Folded in, same day:** RAMDISK_PLAN.md is now [IMPLEMENTATION_PLAN.md §8a](IMPLEMENTATION_PLAN.md) (Draft 3). The plan's own tables gained H-14 to H-19, G6 and G7, the M5/M6 timing and critical path, a 0.4.0/0.4.x checklist (§9.5), an FR-RAM traceability row and the RAM risks; RAMDISK_PLAN.md is a pointer. G5 (v1.0.0) now follows G6 and G7 (OD-6).
+- **Next:** M5-03 (`RamFs`) and M5-04 (profile and config); they touch different crates and can run in parallel.
 
 ## 2026-12-12: M5-01 spike (RAM disk)
 
