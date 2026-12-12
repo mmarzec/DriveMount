@@ -4,11 +4,11 @@ Notes for the next session: decisions, open issues and anything half-done. Newes
 
 ## 2026-12-12: M5-02 spec changes and ADR-0006 (RAM disk)
 
-**Status: drafted on branch `spec/m5-02-ram`, not merged; waits for H-14 (the owner's review).** [SPECIFICATION.md](SPECIFICATION.md) is Draft 3; [ADR-0006](adr/0006-ram-disk-persistence.md) is *Proposed*. No code changed.
+**Status: done; M5-02 ticked. The owner approved it (H-14) the same day, including the choices below, and it is merged into main.** [SPECIFICATION.md](SPECIFICATION.md) is Draft 3; [ADR-0006](adr/0006-ram-disk-persistence.md) is *Accepted*. No code changed.
 
 - **Spec:** §1.2 adds M5/M6 and the releases (0.3.0 as shipped, 0.4.0, 0.4.x, then 1.0.0 signed with RAM disks, OD-6); new §3.11 FR-RAM-01 to 12; FR-APP-04/05 per OD-9 (a mode 2 save holds shutdown up; the 5 s apply to the other drives); new §5.11 (RamFs, no `CachedFs`, kernel cache `INFINITE`, local disk without a volume GUID, saving and loading); §6.1 `protocol = "ram"`, new §6.5 images; §7.2 form and loss warnings, §7.3 rules, new §7.4.4 questions, §7.8 E-RAM-FULL, E-RAM-IMAGE, E-RAM-SAVE; and the lines these touch (FR-PROF-06/07/08, FR-MNT-05/07/09, FR-NOT-01, NFR-PERF-04, NFR-REL-04, NFR-MAINT-03, §5.3–5.8, §8, §9, §10, §11, §12).
 - **ADR-0006:** the three modes; image format v1 (64-byte header with its own CRC32C, tree, data runs without zero pages, trailer with the file's CRC32C); atomic replace; why continuous mode appends a log to a checkpoint rather than rewriting the image. The log's record format stays for M6-01.
-- **Choices the plan did not make, for the owner to check at H-14:**
+- **Choices the plan did not make, approved with the rest at H-14:**
   - RAM drives also skip **write-behind** (the plan named `CachedFs` and read-ahead only);
   - deleting a profile deletes its **image files**; *Remove my settings* at uninstall deletes images in the default folder; changing the folder **moves** the image on Save;
   - a chosen image folder that is **missing at mount refuses the mount** (E-RAM-IMAGE), so a removed USB disk cannot lead to an empty disk overwriting the image;
@@ -18,7 +18,7 @@ Notes for the next session: decisions, open issues and anything half-done. Newes
   - `MountBackend` gains `save_now` and `ram_status`, and `unmount` may refuse with `SaveFailed` (as SMB's `FilesOpen`); `unmount_forced` still tries the save;
   - the timer starts at 30 minutes in the form.
 - **For M5-06:** the WinFsp banner and settings line now say "SSH, NFS and RAM drives" (`main_window.slint`, `settings_page.slint`, `ui/tests.rs`, USER_GUIDE).
-- **Next:** H-14. Once approved: merge, fold RAMDISK_PLAN into IMPLEMENTATION_PLAN as §8a, then M5-03 and M5-04 (they can run in parallel).
+- **Next:** fold RAMDISK_PLAN into IMPLEMENTATION_PLAN as §8a, then M5-03 and M5-04 (they can run in parallel).
 
 ## 2026-12-12: M5-01 spike (RAM disk)
 

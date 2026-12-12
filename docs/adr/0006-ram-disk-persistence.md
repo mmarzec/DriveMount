@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| Status | **Proposed** (M5-02, 2026-12-12); for the owner's approval at H-14. M6-01 adds the log's record format, commit, checkpoint and recovery rules as an addendum, approved at H-17 |
+| Status | **Accepted** by the owner on 2026-12-12 (M5-02, H-14). M6-01 adds the log's record format, commit, checkpoint and recovery rules as an addendum, approved at H-17 |
 | Date | 2026-12-12 |
 | Decided by | Owner: the modes, their names and what each may lose (RAMDISK_PLAN §2, OD-6 to OD-12). AI agent: the image format, and why continuous mode adds a log (plan task M5-02) |
 | Applies to | `drivemount-ram` (`RamFs`, the image writer and reader), the RAM branch of the backend factory, the mount manager's save triggers; spec §3.11 (FR-RAM), §5.11, §6.5 |

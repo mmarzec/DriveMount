@@ -3,7 +3,7 @@
 | | |
 |---|---|
 | Document | Software specification |
-| Status | Draft 3: RAM disks added (M5-02), awaiting the owner's approval (H-14) |
+| Status | Draft 3: RAM disks added (M5-02), approved by the owner on 2026-12-12 (H-14) |
 | Date | 2026-12-12 (Draft 2, licence decided: 2026-11-03) |
 | Product | DriveMount (working title), executable `drivemount.exe` |
 | Companion | [ANALYSIS.md](ANALYSIS.md): reference program, problems, technology rationale |
