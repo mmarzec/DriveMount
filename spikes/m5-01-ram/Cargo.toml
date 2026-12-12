@@ -1,0 +1,39 @@
+[package]
+name = "m5-01-ram"
+version = "0.0.0"
+edition = "2024"
+publish = false
+license = "GPL-3.0-or-later"
+description = "Spike M5-01: RAM disk as a local disk, speed, paging and saving (throw-away)"
+
+# Spikes stay outside the main workspace. winfsp-disk is a copy of crates/drivemount-winfsp whose
+# volume prefix is optional, so the same adapter can mount a local disk.
+[workspace]
+members = [".", "winfsp-disk"]
+
+[dependencies]
+drivemount-vfs = { path = "../../crates/drivemount-vfs", features = ["testing"] }
+drivemount-win = { path = "../../crates/drivemount-win" }
+drivemount-winfsp = { path = "winfsp-disk" }
+async-trait = "=0.1.92"
+bytes = "=1.12.1"
+tokio = { version = "=1.54.1", features = ["rt-multi-thread", "sync", "time", "macros"] }
+anyhow = "1"
+sha2 = "=0.11.1"
+fastrand = "2"
+windows = { version = "=0.61.3", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Memory",
+    "Win32_System_ProcessStatus",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+] }
+
+[build-dependencies]
+winfsp = { version = "=0.13.2", default-features = false, features = ["system", "delayload"] }
+
+[profile.release]
+debug = 1
