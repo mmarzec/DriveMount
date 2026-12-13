@@ -6,9 +6,12 @@
 //! `check_*` take a value of the model's type. `parse_*` take what is in a text box, apply the same
 //! rule and give that value.
 //!
-//! All of this is free of I/O but the key file, which has to be looked at (`read_key_head`), and that
-//! is passed in. It only looks at the start of the file: what `drivemount-sftp` decides at connect time
-//! (spec §5.7), such as an RSA key's size, is not known here.
+//! All of this is free of I/O but what has to be looked at, which is passed in as [`Surroundings`]: the
+//! key file (`read_key_head`), a RAM disk's image folder (`probe_image_dir`), this PC's memory and
+//! the drives in use. Only the start of a key file is read: what `drivemount-sftp` decides at connect
+//! time (spec §5.7), such as an RSA key's size, is not known here.
+
+mod ram;
 
 use std::fmt;
 use std::fs::File;
@@ -19,6 +22,10 @@ use std::path::Path;
 use drivemount_vfs::{DriveLetter, RemotePath, Secret};
 use thiserror::Error;
 
+pub use self::ram::{
+    SizeWarning, check_image_dir, check_persistence, check_ram_size, max_ram_mib, probe_image_dir,
+    ram_size_warning, size_text,
+};
 use super::paste::split_host;
 use super::{
     DEFAULT_PORT, DriveChoice, JumpAuth, JumpHost, NfsProfile, Profile, Protocol, SftpAuth,
@@ -113,6 +120,14 @@ pub enum Field {
     NfsPort,
     /// NFS: the fixed MOUNT port.
     MountPort,
+    /// RAM disk: the size.
+    Size,
+    /// RAM disk: what it keeps.
+    Persistence,
+    /// RAM disk: the timer's minutes.
+    SaveEvery,
+    /// RAM disk: the image folder.
+    ImageFolder,
 }
 
 /// What is wrong with a value. `Display` is the text to show (spec §7.3), in English for now.
@@ -217,6 +232,37 @@ pub enum Problem {
     /// Neither empty nor 1–65535.
     #[error("Leave empty to ask the portmapper, or use 1–65535")]
     NfsPortInvalid,
+    /// Below 16 MiB, or above 80% of this PC's memory, which is `max_mib` (FR-RAM-02). `None` when
+    /// the memory is not known, which leaves only the lower limit.
+    #[error("{}", ram::size_range_text(*.max_mib))]
+    SizeOutOfRange {
+        /// The largest size allowed on this PC, in MiB.
+        max_mib: Option<u64>,
+    },
+    /// Below what the disk's saved image holds, in bytes (FR-RAM-11).
+    #[error("The saved image holds {}: choose at least that much", ram::bytes_text_up(*.used))]
+    SizeBelowImage {
+        /// What the image holds, counted as the disk counts it.
+        used: u64,
+    },
+    /// Continuous mode, from a file of a newer DriveMount (M6).
+    #[error("Continuous saving needs a newer DriveMount")]
+    ContinuousNotYet,
+    /// A timer outside 5–1440 minutes.
+    #[error("Save every 5 to 1440 minutes")]
+    SaveEveryOutOfRange,
+    /// Not an absolute path of a drive or a share, or a `\\?\` form.
+    #[error("Choose a folder by its full path")]
+    FolderNotFull,
+    /// No such folder.
+    #[error("This folder does not exist")]
+    FolderMissing,
+    /// A file cannot be made in it.
+    #[error("This folder cannot be written")]
+    FolderNotWritable,
+    /// On a letter a DriveMount profile holds or prefers, or under `\\drivemount\` (FR-RAM-08).
+    #[error("Choose a folder that is not on a DriveMount drive")]
+    FolderOnDriveMount,
 }
 
 /// A [`Problem`] and the box to mark.
@@ -251,6 +297,8 @@ pub struct Validation {
     pub errors: Vec<FieldError>,
     /// On the Drive box.
     pub drive_warning: Option<DriveWarning>,
+    /// On a RAM disk's Size box, when the size is allowed but more than half of this PC's memory.
+    pub size_warning: Option<SizeWarning>,
 }
 
 impl Validation {
@@ -276,13 +324,56 @@ impl Validation {
     }
 }
 
+/// What the rules look at outside the profiles. The rules do no I/O of their own, so each part is
+/// passed in, and a test can say what is there.
+#[derive(Clone, Copy)]
+pub struct Surroundings<'a> {
+    /// Reads the start of a key file: [`read_key_head`].
+    pub read_key: &'a dyn Fn(&Path) -> io::Result<Secret<Vec<u8>>>,
+    /// Checks that a chosen image folder is there and takes a file: [`probe_image_dir`]. It is only
+    /// called for a folder that passed the other rules, so never for one on a DriveMount drive.
+    pub probe_folder: &'a dyn Fn(&Path) -> Result<(), Problem>,
+    /// This PC's physical memory in bytes. `None` leaves out the 80% limit and the 50% warning, as
+    /// there is nothing to measure them by.
+    pub physical_memory: Option<u64>,
+    /// What the profile's saved image holds, in bytes, if it has one (FR-RAM-11).
+    pub image_used: Option<u64>,
+    /// The letters drives hold now: an image folder may not be on one, nor on a letter a profile
+    /// prefers (FR-RAM-08).
+    pub held_letters: &'a [DriveLetter],
+}
+
+impl<'a> Surroundings<'a> {
+    /// Key files read by `read_key`, and nothing else looked at: every image folder is taken to be
+    /// there, the memory is not known, there is no image and no letter is held. This is what reading
+    /// the file uses, as a folder on a disk that is not plugged in is not a broken profile.
+    #[must_use]
+    pub fn keys_only(read_key: &'a dyn Fn(&Path) -> io::Result<Secret<Vec<u8>>>) -> Self {
+        Self {
+            read_key,
+            probe_folder: &any_folder_is_there,
+            physical_memory: None,
+            image_used: None,
+            held_letters: &[],
+        }
+    }
+}
+
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "it stands in for `probe_image_dir`"
+)]
+const fn any_folder_is_there(_: &Path) -> Result<(), Problem> {
+    Ok(())
+}
+
 /// Checks a whole profile. `others` may include the profile itself, which is told apart by its id, so
-/// the dialog can pass the whole list. Pass [`read_key_head`] as `read_key`.
+/// the dialog can pass the whole list.
 #[must_use]
 pub fn validate_profile(
     profile: &Profile,
     others: &[Profile],
-    read_key: &dyn Fn(&Path) -> io::Result<Secret<Vec<u8>>>,
+    surroundings: &Surroundings<'_>,
 ) -> Validation {
     let others = || others.iter().filter(|other| other.id != profile.id);
     let mut result = Validation::default();
@@ -298,9 +389,22 @@ pub fn validate_profile(
     );
 
     match &profile.protocol {
-        Protocol::Sftp(sftp) => check_sftp(&mut result, sftp, read_key),
+        Protocol::Sftp(sftp) => check_sftp(&mut result, sftp, surroundings.read_key),
         Protocol::Smb(smb) => check_smb(&mut result, smb),
         Protocol::Nfs(nfs) => check_nfs(&mut result, nfs),
+        Protocol::Ram(ram) => {
+            // Any profile's letter, its own included: a disk cannot keep its image on itself.
+            let preferred = others()
+                .chain([profile])
+                .filter_map(|profile| match profile.drive {
+                    DriveChoice::Letter(letter) => Some(letter),
+                    DriveChoice::Auto => None,
+                });
+            let letters: Vec<DriveLetter> = preferred
+                .chain(surroundings.held_letters.iter().copied())
+                .collect();
+            ram::check(&mut result, ram, &letters, surroundings);
+        }
     }
     result
 }
@@ -1157,7 +1261,7 @@ mod tests {
             path: PathBuf::from("key.ppk"),
             remember: false,
         };
-        let result = validate_profile(&profile, &[], &key_file);
+        let result = validate_profile(&profile, &[], &Surroundings::keys_only(&key_file));
         assert_eq!(result.problem(Field::KeyFile), Some(Problem::KeyFilePpk));
         assert!(!result.can_save());
     }
@@ -1330,7 +1434,7 @@ mod tests {
         other.drive = letter('Z');
         let mut profile = valid();
         profile.drive = letter('Z');
-        let result = validate_profile(&profile, &[other], &key_file);
+        let result = validate_profile(&profile, &[other], &Surroundings::keys_only(&key_file));
         assert_eq!(
             result.drive_warning,
             Some(DriveWarning::AlsoUsedBy("NAS backup".to_owned()))
@@ -1452,7 +1556,7 @@ mod tests {
 
     #[test]
     fn a_good_profile_can_be_saved() {
-        let result = validate_profile(&valid(), &[], &no_file);
+        let result = validate_profile(&valid(), &[], &Surroundings::keys_only(&no_file));
         assert_eq!(result, Validation::default());
         assert!(result.can_save());
     }
@@ -1482,7 +1586,7 @@ mod tests {
             },
         });
 
-        let result = validate_profile(&profile, &[], &no_file);
+        let result = validate_profile(&profile, &[], &Surroundings::keys_only(&no_file));
 
         let expected = [
             (Field::Name, Problem::NameRequired),
@@ -1510,7 +1614,7 @@ mod tests {
         profile.drive = letter('Z');
         let saved = [profile.clone()];
 
-        let result = validate_profile(&profile, &saved, &no_file);
+        let result = validate_profile(&profile, &saved, &Surroundings::keys_only(&no_file));
 
         assert_eq!(result, Validation::default(), "same id, name and letter");
     }
@@ -1522,7 +1626,7 @@ mod tests {
         profile.id = Uuid::new_v4();
         profile.name = "production".to_owned();
 
-        let result = validate_profile(&profile, &saved, &no_file);
+        let result = validate_profile(&profile, &saved, &Surroundings::keys_only(&no_file));
 
         assert_eq!(result.problem(Field::Name), Some(Problem::NameTaken));
     }
@@ -1537,7 +1641,7 @@ mod tests {
         ] {
             let mut profile = valid();
             sftp(&mut profile).auth = auth;
-            assert!(validate_profile(&profile, &[], &panics).can_save());
+            assert!(validate_profile(&profile, &[], &Surroundings::keys_only(&panics)).can_save());
         }
     }
 
@@ -1558,9 +1662,9 @@ mod tests {
             },
         });
 
-        assert!(validate_profile(&profile, &[], &key_file).can_save());
+        assert!(validate_profile(&profile, &[], &Surroundings::keys_only(&key_file)).can_save());
 
-        let result = validate_profile(&profile, &[], &no_file);
+        let result = validate_profile(&profile, &[], &Surroundings::keys_only(&no_file));
         assert_eq!(
             result.problem(Field::KeyFile),
             Some(Problem::KeyFileMissing)
@@ -1586,7 +1690,7 @@ mod tests {
                 username: username.map(str::to_owned),
                 auth: JumpAuth::Agent,
             });
-            let result = validate_profile(&profile, &[], &no_file);
+            let result = validate_profile(&profile, &[], &Surroundings::keys_only(&no_file));
             assert_eq!(
                 result.problem(Field::JumpHost),
                 Some(Problem::JumpHostInvalid),
@@ -1603,7 +1707,7 @@ mod tests {
         };
         let (mut first, mut second) = (new(), new());
         assert_ne!(first.id, second.id);
-        assert!(validate_profile(&first, &[], &no_file).can_save());
+        assert!(validate_profile(&first, &[], &Surroundings::keys_only(&no_file)).can_save());
         assert_eq!(first.drive, DriveChoice::Auto);
         assert!(first.auto_reconnect);
         let fields = sftp(&mut first);
@@ -1797,7 +1901,11 @@ mod tests {
     #[test]
     fn a_whole_smb_profile_is_checked_field_by_field() {
         assert_eq!(
-            validate_profile(&share(SmbAuth::Ask), &[], &no_file),
+            validate_profile(
+                &share(SmbAuth::Ask),
+                &[],
+                &Surroundings::keys_only(&no_file)
+            ),
             Validation::default()
         );
 
@@ -1808,7 +1916,7 @@ mod tests {
         fields.sub_path = r"a\..".to_owned();
         fields.domain = "CO RP".to_owned();
         fields.username = String::new();
-        let marked: Vec<_> = validate_profile(&profile, &[], &no_file)
+        let marked: Vec<_> = validate_profile(&profile, &[], &Surroundings::keys_only(&no_file))
             .errors
             .into_iter()
             .map(|error| (error.field, error.problem))
@@ -1829,10 +1937,10 @@ mod tests {
     fn a_domain_in_both_boxes_is_marked_on_the_domain() {
         let mut profile = share(SmbAuth::Ask);
         smb(&mut profile).username = "me@corp.example".to_owned();
-        assert!(validate_profile(&profile, &[], &no_file).can_save());
+        assert!(validate_profile(&profile, &[], &Surroundings::keys_only(&no_file)).can_save());
 
         smb(&mut profile).domain = "CORP".to_owned();
-        let result = validate_profile(&profile, &[], &no_file);
+        let result = validate_profile(&profile, &[], &Surroundings::keys_only(&no_file));
         assert_eq!(result.problem(Field::Domain), Some(Problem::DomainTwice));
         assert_eq!(result.problem(Field::User), None);
     }
@@ -1843,7 +1951,7 @@ mod tests {
         let mut profile = share(SmbAuth::WindowsUser);
         smb(&mut profile).username = String::new();
         smb(&mut profile).domain = "CO RP".to_owned();
-        assert!(validate_profile(&profile, &[], &no_file).can_save());
+        assert!(validate_profile(&profile, &[], &Surroundings::keys_only(&no_file)).can_save());
     }
 
     #[test]
@@ -1854,7 +1962,7 @@ mod tests {
         profile.name = "production".to_owned();
         profile.drive = letter('M');
 
-        let result = validate_profile(&profile, &[other], &no_file);
+        let result = validate_profile(&profile, &[other], &Surroundings::keys_only(&no_file));
         assert_eq!(result.problem(Field::Name), Some(Problem::NameTaken));
         assert_eq!(
             result.drive_warning,
@@ -1958,7 +2066,7 @@ mod tests {
     #[test]
     fn a_whole_nfs_profile_is_checked_field_by_field() {
         assert_eq!(
-            validate_profile(&export(), &[], &no_file),
+            validate_profile(&export(), &[], &Surroundings::keys_only(&no_file)),
             Validation::default()
         );
 
@@ -1969,7 +2077,7 @@ mod tests {
         fields.nfs_port = Some(0);
         fields.mount_port = Some(0);
         fields.cache_ttl_secs = 61;
-        let marked: Vec<_> = validate_profile(&profile, &[], &no_file)
+        let marked: Vec<_> = validate_profile(&profile, &[], &Surroundings::keys_only(&no_file))
             .errors
             .into_iter()
             .map(|error| (error.field, error.problem))

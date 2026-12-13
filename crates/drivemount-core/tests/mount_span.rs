@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use drivemount_core::config::{Config, ConfigStore, Settings};
 use drivemount_core::manager::{
-    BackendFactory, DriveLetters, ManagerParts, MountEvent, MountManager, MountState,
+    BackendFactory, DriveLetters, ManagerParts, MountEvent, MountManager, MountState, RamDisks,
 };
 use drivemount_core::profile::{Profile, Protocol, SftpAuth, SftpProfile};
 use drivemount_vfs::{
@@ -68,6 +68,18 @@ struct AllFree;
 impl DriveLetters for AllFree {
     fn is_free(&self, _: DriveLetter) -> io::Result<bool> {
         Ok(true)
+    }
+}
+
+struct NoRam;
+
+impl RamDisks for NoRam {
+    fn physical_memory(&self) -> Option<u64> {
+        None
+    }
+
+    fn image_used(&self, _: &Profile) -> Option<u64> {
+        None
     }
 }
 
@@ -138,6 +150,7 @@ async fn a_mount_is_a_span_with_the_id_and_name_of_its_profile() {
         secrets: Arc::new(MemorySecretStore::new()),
         letters: Arc::new(AllFree),
         prompter: Arc::new(NoPrompts),
+        ram: Arc::new(NoRam),
     });
 
     let mut events = manager.subscribe();

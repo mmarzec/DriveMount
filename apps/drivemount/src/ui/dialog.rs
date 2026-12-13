@@ -1114,7 +1114,7 @@ fn remembers_password(profile: &Profile) -> bool {
     match &profile.protocol {
         Protocol::Sftp(sftp) => matches!(sftp.auth, SftpAuth::Password { remember: true }),
         Protocol::Smb(smb) => smb.auth == SmbAuth::Password { remember: true },
-        Protocol::Nfs(_) => false,
+        Protocol::Nfs(_) | Protocol::Ram(_) => false,
     }
 }
 

@@ -12,9 +12,9 @@ use drivemount_core::profile::{
     DEFAULT_CACHE_TTL_SECS, DEFAULT_KEEPALIVE_SECS, DEFAULT_NFS_ID, DEFAULT_PORT,
     DEFAULT_REMOTE_PATH, DriveChoice, DriveWarning, Field, FieldError, JumpAuth, JumpHost,
     NfsProfile, Problem, Profile, Protocol, SftpAuth, SftpProfile, SmbAuth, SmbProfile,
-    parse_cache_secs, parse_id, parse_jump_host, parse_keepalive_secs, parse_nfs_port,
-    parse_pasted_export, parse_pasted_host, parse_pasted_unc, parse_port, split_smb_user,
-    validate_profile,
+    Surroundings, parse_cache_secs, parse_id, parse_jump_host, parse_keepalive_secs,
+    parse_nfs_port, parse_pasted_export, parse_pasted_host, parse_pasted_unc, parse_port,
+    split_smb_user, validate_profile,
 };
 use drivemount_vfs::{DriveLetter, Secret, SecretSlot};
 use drivemount_win::credentials::MAX_SECRET_UNITS;
@@ -196,6 +196,8 @@ pub(super) fn form_of(profile: &Profile, drives: &[DriveChoice]) -> DialogForm {
         Protocol::Sftp(sftp) => sftp,
         Protocol::Smb(smb) => return smb_form(smb, common),
         Protocol::Nfs(nfs) => return nfs_form(nfs, common),
+        // M5-06 gives a RAM disk boxes of its own; until then `build` keeps what it has.
+        Protocol::Ram(_) => return common,
     };
     let mut form = DialogForm {
         protocol: ProtocolChoice::Ssh,
@@ -343,9 +345,14 @@ pub(super) fn check(
 ) -> Checked {
     let mut errors = Vec::new();
     let profile = build(form, base, &mut errors);
-    let validation = validate_profile(&profile, others, &|_| {
-        Ok(Secret::new(ANY_PRIVATE_KEY.to_vec()))
-    });
+    // Key files are checked apart, off the UI thread, and so will image folders be (M5-06). Save
+    // checks both again.
+    let any_key = |_: &Path| Ok(Secret::new(ANY_PRIVATE_KEY.to_vec()));
+    let surroundings = Surroundings {
+        physical_memory: drivemount_win::memory::physical(),
+        ..Surroundings::keys_only(&any_key)
+    };
+    let validation = validate_profile(&profile, others, &surroundings);
     errors.extend(validation.errors);
 
     let mut pending = Vec::new();
@@ -376,7 +383,7 @@ pub(super) fn check(
             smb.auth == SmbAuth::Password { remember: true } && too_long(&form.password),
             false,
         ),
-        Protocol::Nfs(_) => (false, false),
+        Protocol::Nfs(_) | Protocol::Ram(_) => (false, false),
     };
 
     Checked {
@@ -427,6 +434,17 @@ fn build(form: &DialogForm, base: &Base, errors: &mut Vec<FieldError>) -> Profil
         .ok()
         .and_then(|place| base.drives.get(place).copied())
         .unwrap_or(DriveChoice::Auto);
+    // Until M5-06 gives a RAM disk boxes of its own, the dialog changes only what every profile has.
+    if let Some(original) = &base.original
+        && matches!(original.protocol, Protocol::Ram(_))
+    {
+        return Profile {
+            name,
+            drive,
+            mount_on_start: form.mount_on_start,
+            ..original.clone()
+        };
+    }
     if form.protocol == ProtocolChoice::Smb {
         let auth = match form.smb_auth {
             SmbAuthChoice::Password => SmbAuth::Password {
@@ -701,6 +719,8 @@ pub(super) fn fill_from_smb_user(form: &mut DialogForm, text: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use drivemount_core::profile::{Persistence, RamProfile};
+
     use super::*;
 
     const AGENT: SftpAuth = SftpAuth::Agent;
@@ -1462,6 +1482,32 @@ mod tests {
             assert_eq!(checked.errors, [], "{}", profile.name);
             assert_eq!(checked.profile, profile);
         }
+    }
+
+    /// Until M5-06 gives RAM disks boxes of their own, the dialog changes only the common fields of
+    /// one, whatever the protocol boxes say, and keeps the rest.
+    #[test]
+    fn a_ram_disk_keeps_its_own_fields_through_the_dialog() {
+        let mut ram = RamProfile::new(4096);
+        ram.persistence = Persistence::Snapshot {
+            every_mins: Some(30),
+        };
+        ram.network_drive = true;
+        let profile = Profile::new("Scratch", Protocol::Ram(ram));
+        let checked = round_trip(&profile);
+        assert_eq!(checked.errors, []);
+        assert_eq!(checked.profile, profile);
+
+        let base = Base::new(Some(profile.clone()), false);
+        let form = DialogForm {
+            name: "Scratch 2".into(),
+            mount_on_start: true,
+            ..form_of(&profile, &base.drives)
+        };
+        let checked = check(&form, &base, &[], &KeyChecks::default());
+        assert_eq!(checked.profile.protocol, profile.protocol);
+        assert_eq!(checked.profile.name, "Scratch 2");
+        assert!(checked.profile.mount_on_start && !checked.profile.auto_reconnect);
     }
 
     /// FR-NFS-01's defaults, and AUTH_SYS has nothing to remember.

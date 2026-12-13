@@ -8,6 +8,7 @@ use drivemount_core::profile::{DriveChoice, Profile, Protocol, SftpAuth, SmbAuth
 use drivemount_vfs::DriveLetter;
 
 use super::form::jump_text;
+use super::list::size_text;
 
 /// The port Windows maps SMB shares on.
 const SMB_PORT: u16 = 445;
@@ -90,6 +91,25 @@ impl Details {
                     mount_on_start: profile.mount_on_start,
                     auto_reconnect: profile.auto_reconnect,
                     read_only: profile.read_only,
+                    cache_secs: 0,
+                    keepalive_secs: 0,
+                };
+            }
+            // M5-06 gives a RAM disk lines of its own (*Size*, *Used*, *Persistence*, *Last saved*).
+            Protocol::Ram(ram) => {
+                return Self {
+                    smb: false,
+                    nfs: None,
+                    host: String::new(),
+                    port: 0,
+                    user: String::new(),
+                    login: Login::Ask,
+                    remote_path: size_text(ram.size_bytes()),
+                    drive,
+                    jump_host: String::new(),
+                    mount_on_start: profile.mount_on_start,
+                    auto_reconnect: false,
+                    read_only: false,
                     cache_secs: 0,
                     keepalive_secs: 0,
                 };

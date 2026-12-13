@@ -97,6 +97,17 @@ pub trait BackendFactory: Send + Sync + 'static {
     ) -> Result<Duration, ConnectError>;
 }
 
+/// What the manager asks the system about RAM disks (FR-RAM-02, FR-RAM-11). The app has the real one.
+pub trait RamDisks: Send + Sync + 'static {
+    /// This PC's physical memory in bytes (`GlobalMemoryStatusEx`'s `ullTotalPhys`), or `None` if it
+    /// cannot be read. Asked at every Save and mount, as spec §7.3 says.
+    fn physical_memory(&self) -> Option<u64>;
+
+    /// What the saved image of this RAM disk holds, in bytes counted as the disk counts them, or
+    /// `None` if it has none. It may block, and is never called on an async worker thread.
+    fn image_used(&self, profile: &Profile) -> Option<u64>;
+}
+
 /// A profile's state (spec §5.5).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MountState {
@@ -202,6 +213,8 @@ pub struct ManagerParts {
     /// Asks the user things on behalf of backends. It has to take one question at a time, as profiles
     /// mounting together all use it (FR-MNT-08).
     pub prompter: Arc<dyn Prompter>,
+    /// What the system says about RAM disks.
+    pub ram: Arc<dyn RamDisks>,
 }
 
 struct Shared {
@@ -211,6 +224,7 @@ struct Shared {
     secrets: Arc<dyn SecretStore>,
     allocator: Allocator,
     prompter: Arc<dyn Prompter>,
+    ram: Arc<dyn RamDisks>,
     events: broadcast::Sender<MountEvent>,
 }
 
@@ -245,6 +259,7 @@ impl MountManager {
             secrets,
             letters,
             prompter,
+            ram,
         } = parts;
         let ids: Vec<Uuid> = store.config().profiles.iter().map(|p| p.id).collect();
         let shared = Arc::new(Shared {
@@ -253,6 +268,7 @@ impl MountManager {
             secrets,
             allocator: Allocator::new(letters),
             prompter,
+            ram,
             events: broadcast::Sender::new(EVENTS),
         });
         let manager = Self {

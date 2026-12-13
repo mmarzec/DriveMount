@@ -29,6 +29,7 @@ use tokio::sync::watch;
 use uuid::Uuid;
 
 use super::*;
+use crate::backend::SystemRamDisks;
 
 const PATIENCE: Duration = Duration::from_secs(10);
 
@@ -189,6 +190,7 @@ fn fixture_from(folder: TempDir) -> Fixture {
             secrets: Arc::new(MemorySecretStore::new()),
             letters: Arc::new(AllFree),
             prompter: ui.prompter(),
+            ram: Arc::new(SystemRamDisks),
         })
     };
     let (post, actions) = std_mpsc::channel::<UiAction>();
