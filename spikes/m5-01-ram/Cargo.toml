@@ -14,6 +14,8 @@ members = [".", "winfsp-disk"]
 [dependencies]
 drivemount-vfs = { path = "../../crates/drivemount-vfs", features = ["testing"] }
 drivemount-win = { path = "../../crates/drivemount-win" }
+# M5-03: the shipped RamFs, to check that the speed numbers hold (--lock ram).
+drivemount-ram = { path = "../../crates/drivemount-ram" }
 drivemount-winfsp = { path = "winfsp-disk" }
 async-trait = "=0.1.92"
 bytes = "=1.12.1"

@@ -21,6 +21,7 @@ repository = "https://github.com/mmarzec/DriveMount"
 # Our crates
 drivemount-core = { path = "crates/drivemount-core" }
 drivemount-nfs = { path = "crates/drivemount-nfs" }
+drivemount-ram = { path = "crates/drivemount-ram" }
 drivemount-sftp = { path = "crates/drivemount-sftp" }
 drivemount-smb = { path = "crates/drivemount-smb" }
 drivemount-vfs = { path = "crates/drivemount-vfs" }
