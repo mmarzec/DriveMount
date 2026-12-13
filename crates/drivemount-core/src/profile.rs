@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! What a saved connection is (spec §6.1), its rules (the `validate` submodule, spec §7.3) and
-//! splitting pasted text (the `paste` submodule, FR-PROF-05, FR-SMB-01; `nfs_paste`, M4).
+//! What a saved connection or RAM disk is (spec §6.1), its rules (the `validate` submodule, spec §7.3)
+//! and splitting pasted text (the `paste` submodule, FR-PROF-05, FR-SMB-01; `nfs_paste`, M4).
 //!
 //! A profile holds no secrets. They are in Credential Manager, under the profile's [`id`](Profile::id)
 //! (NFR-SEC-01), and `remember` only says whether one is meant to be there.
@@ -11,7 +11,8 @@ mod paste;
 mod unc;
 mod validate;
 
-use std::path::PathBuf;
+use std::env;
+use std::path::{Path, PathBuf};
 
 use drivemount_vfs::DriveLetter;
 use uuid::Uuid;
@@ -20,12 +21,13 @@ pub use self::nfs_paste::{PastedExport, parse_pasted_export};
 pub use self::paste::{PastedHost, parse_pasted_host};
 pub use self::unc::{PastedUnc, SmbUser, parse_pasted_unc, split_smb_user};
 pub use self::validate::{
-    DriveWarning, Field, FieldError, JumpTarget, Problem, Validation, check_cache_secs,
-    check_domain, check_drive, check_export, check_host, check_keepalive_secs, check_key_file,
-    check_name, check_nfs_server, check_port, check_remote_path, check_server, check_share,
-    check_smb_user, check_sub_path, check_user, drive_warning, parse_cache_secs, parse_drive,
-    parse_id, parse_jump_host, parse_keepalive_secs, parse_nfs_port, parse_port, read_key_head,
-    validate_profile,
+    DriveWarning, Field, FieldError, JumpTarget, Problem, SizeWarning, Surroundings, Validation,
+    check_cache_secs, check_domain, check_drive, check_export, check_host, check_image_dir,
+    check_keepalive_secs, check_key_file, check_name, check_nfs_server, check_persistence,
+    check_port, check_ram_size, check_remote_path, check_server, check_share, check_smb_user,
+    check_sub_path, check_user, drive_warning, max_ram_mib, parse_cache_secs, parse_drive,
+    parse_id, parse_jump_host, parse_keepalive_secs, parse_nfs_port, parse_port, probe_image_dir,
+    ram_size_warning, read_key_head, size_text, validate_profile,
 };
 
 /// The SSH port.
@@ -38,6 +40,12 @@ pub const DEFAULT_CACHE_TTL_SECS: u64 = 5;
 pub const DEFAULT_KEEPALIVE_SECS: u64 = 15;
 /// The UID and GID an NFS profile starts with (FR-NFS-01): the first user on most Linux systems.
 pub const DEFAULT_NFS_ID: u32 = 1000;
+/// Bytes in a MiB, which is what a RAM disk's MB means, as in Windows (spec §7.3).
+pub const MIB: u64 = 1 << 20;
+/// The smallest RAM disk, in MiB (FR-RAM-02).
+pub const MIN_RAM_MIB: u64 = 16;
+/// How long continuous mode waits before it writes a change (OD-11). Continuous mode is M6's.
+pub const DEFAULT_CONTINUOUS_DELAY_MS: u32 = 1000;
 
 /// A saved connection.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -59,9 +67,11 @@ pub struct Profile {
 }
 
 impl Profile {
-    /// A new profile with a new id, on an automatic letter, reconnecting by itself.
+    /// A new profile with a new id, on an automatic letter, reconnecting by itself. A RAM disk has no
+    /// connection to lose (FR-RAM-12), so it does not reconnect: the file has no key for it.
     #[must_use]
     pub fn new(name: impl Into<String>, protocol: Protocol) -> Self {
+        let auto_reconnect = !matches!(protocol, Protocol::Ram(_));
         Self {
             id: Uuid::new_v4(),
             name: name.into(),
@@ -69,7 +79,7 @@ impl Profile {
             drive: DriveChoice::Auto,
             read_only: false,
             mount_on_start: false,
-            auto_reconnect: true,
+            auto_reconnect,
         }
     }
 
@@ -111,6 +121,9 @@ pub enum Protocol {
     Smb(SmbProfile),
     /// An NFSv3 export, through WinFsp (FR-NFS).
     Nfs(NfsProfile),
+    /// A disk in DriveMount's own memory, through WinFsp (FR-RAM). It is never read-only and never
+    /// reconnects: [`Profile::read_only`] and [`Profile::auto_reconnect`] are false for it.
+    Ram(RamProfile),
 }
 
 /// The SFTP fields of a profile.
@@ -326,6 +339,78 @@ impl NfsProfile {
     }
 }
 
+/// The RAM disk fields of a profile (FR-RAM-01). It has no secret, server or user.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RamProfile {
+    /// The size limit in MiB: file data and directory entries both count against it (FR-RAM-02).
+    pub size_mib: u64,
+    /// What survives an unmount (FR-RAM-03).
+    pub persistence: Persistence,
+    /// The folder for its image; `None` is the default, `%LOCALAPPDATA%\DriveMount\ramdisks\<id>\`
+    /// (OD-8, FR-RAM-08). See [`image_dir_or_default`](Self::image_dir_or_default).
+    pub image_dir: Option<PathBuf>,
+    /// Mount with the `\drivemount\<slug>` prefix, as the other drives are, instead of as a local disk
+    /// (OD-7, FR-RAM-09).
+    pub network_drive: bool,
+}
+
+impl RamProfile {
+    /// A disk of this size that keeps nothing, with its image in the default folder, mounted as a
+    /// local disk.
+    #[must_use]
+    pub const fn new(size_mib: u64) -> Self {
+        Self {
+            size_mib,
+            persistence: Persistence::None,
+            image_dir: None,
+            network_drive: false,
+        }
+    }
+
+    /// The size limit in bytes.
+    #[must_use]
+    pub const fn size_bytes(&self) -> u64 {
+        self.size_mib.saturating_mul(MIB)
+    }
+
+    /// The folder its image goes in: the chosen one, or the default under `%LOCALAPPDATA%` for the
+    /// profile `id`. `None` if there is no chosen one and `LOCALAPPDATA` is not set.
+    #[must_use]
+    pub fn image_dir_or_default(&self, id: Uuid) -> Option<PathBuf> {
+        match &self.image_dir {
+            Some(dir) => Some(dir.clone()),
+            None => env::var_os("LOCALAPPDATA").map(|base| default_image_dir(Path::new(&base), id)),
+        }
+    }
+}
+
+/// `<local_app_data>\DriveMount\ramdisks\<id>`, where a RAM disk's image goes unless its profile
+/// chooses a folder (OD-8). It is created when first needed.
+#[must_use]
+pub fn default_image_dir(local_app_data: &Path, id: Uuid) -> PathBuf {
+    local_app_data
+        .join("DriveMount")
+        .join("ramdisks")
+        .join(id.to_string())
+}
+
+/// What a RAM disk keeps when it is unmounted (FR-RAM-03, ADR-0006).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Persistence {
+    /// Nothing: the contents are lost at unmount (mode 1).
+    None,
+    /// An image saved at unmount and the other triggers of FR-RAM-05 (mode 2).
+    Snapshot {
+        /// Also save every this many minutes, 5–1440, if anything changed; `None` has no timer.
+        every_mins: Option<u32>,
+    },
+    /// Every change written soon after it is made (mode 3b). M6's: the rules refuse it until then.
+    Continuous {
+        /// How long a change may wait before it is written (OD-11).
+        delay_ms: u32,
+    },
+}
+
 /// Which letter a profile mounts on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DriveChoice {
@@ -383,6 +468,34 @@ mod tests {
         assert_eq!(slug_of(&"😀".repeat(64)).len(), 8);
         let cut_at_a_separator = format!("{} tail", "a".repeat(31));
         assert_eq!(slug_of(&cut_at_a_separator).len(), 31 + 1 + 8);
+    }
+
+    #[test]
+    fn a_ram_disk_does_not_reconnect_and_starts_keeping_nothing() {
+        let profile = Profile::new("Scratch", Protocol::Ram(RamProfile::new(4096)));
+        assert!(!profile.auto_reconnect && !profile.read_only);
+        let Protocol::Ram(ram) = &profile.protocol else {
+            panic!("not RAM");
+        };
+        assert_eq!(ram.persistence, Persistence::None);
+        assert_eq!(ram.image_dir, None);
+        assert!(!ram.network_drive);
+        assert_eq!(ram.size_bytes(), 4 << 30);
+    }
+
+    #[test]
+    fn the_default_image_folder_is_named_by_the_id() {
+        let id = Uuid::from_u128(0x3333_3333_4444_4555_8666_7777_7777_7777);
+        let base = Path::new("local");
+        assert_eq!(
+            default_image_dir(base, id),
+            base.join("DriveMount")
+                .join("ramdisks")
+                .join("33333333-4444-4555-8666-777777777777")
+        );
+        let mut ram = RamProfile::new(64);
+        ram.image_dir = Some(PathBuf::from("chosen"));
+        assert_eq!(ram.image_dir_or_default(id), Some(PathBuf::from("chosen")));
     }
 
     /// The reason the id is there: these would otherwise fight over one prefix.

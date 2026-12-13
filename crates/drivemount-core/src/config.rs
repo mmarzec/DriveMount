@@ -10,7 +10,7 @@
 //! |---|---|
 //! | The file is not TOML, has no valid `schema_version`, or has the wrong shape | Read-only, with nothing loaded |
 //! | A newer `schema_version` | Read-only, with what can be understood |
-//! | A profile that does not fit the model (`port = 70000`, `protocol = "nfs"`) | That profile is in [`Config::unreadable`], and is written back as it was |
+//! | A profile that does not fit the model (`port = 70000`, `protocol = "webdav"`) | That profile is in [`Config::unreadable`], and is written back as it was |
 //! | A profile that fits but breaks a rule (`keepalive_secs = 9999`) | Loaded, and listed by [`Config::invalid_profiles`] |
 //! | A setting with a bad value (`theme = "purple"`) | Its default, listed by [`setting_problems`](ConfigStore::setting_problems) |
 //!
@@ -36,7 +36,7 @@ use toml::Table;
 use uuid::Uuid;
 
 use self::file::{Decoded, Kept, Schema};
-use crate::profile::{FieldError, Profile, validate_profile};
+use crate::profile::{FieldError, Profile, Surroundings, validate_profile};
 
 /// The `schema_version` this build writes.
 pub const SCHEMA_VERSION: u32 = 1;
@@ -61,16 +61,23 @@ pub struct Config {
 
 impl Config {
     /// The profiles that break a rule of spec §7.3, with what is wrong. Only a key file's name is
-    /// looked at, and not the file.
+    /// looked at, and not the file, and a RAM disk's image folder only by its path.
+    ///
+    /// `physical_memory` is this PC's, in bytes: a RAM disk copied from a PC with more memory may be
+    /// larger than this one allows (FR-RAM-02). `None` leaves that out.
     #[must_use]
-    pub fn invalid_profiles(&self) -> Vec<(Uuid, Vec<FieldError>)> {
+    pub fn invalid_profiles(&self, physical_memory: Option<u64>) -> Vec<(Uuid, Vec<FieldError>)> {
         const A_PRIVATE_KEY: &[u8] = b"-----BEGIN OPENSSH PRIVATE KEY-----";
 
         let any_key_is_there = |_: &Path| Ok(Secret::new(A_PRIVATE_KEY.to_vec()));
+        let surroundings = Surroundings {
+            physical_memory,
+            ..Surroundings::keys_only(&any_key_is_there)
+        };
         self.profiles
             .iter()
             .filter_map(|profile| {
-                let errors = validate_profile(profile, &self.profiles, &any_key_is_there).errors;
+                let errors = validate_profile(profile, &self.profiles, &surroundings).errors;
                 (!errors.is_empty()).then_some((profile.id, errors))
             })
             .collect()
@@ -215,8 +222,8 @@ pub enum SaveError {
     /// The store is read-only.
     #[error(transparent)]
     ReadOnly(ReadOnlyReason),
-    /// A key file's path is not Unicode, so TOML cannot hold it.
-    #[error("The key file path of '{profile}' cannot be saved")]
+    /// A key file's or an image folder's path is not Unicode, so TOML cannot hold it.
+    #[error("A file or folder path of '{profile}' cannot be saved")]
     PathNotText {
         /// The profile's name.
         profile: String,

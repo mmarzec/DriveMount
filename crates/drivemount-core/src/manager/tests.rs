@@ -4,7 +4,7 @@
 //! here is real but the backend, the secret store's failures and the system's drive letters: the
 //! file is a real one in a temporary folder.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -24,7 +24,8 @@ use uuid::Uuid;
 use super::*;
 use crate::config::{LetterConflict, LogLevel, Theme};
 use crate::profile::{
-    DriveChoice, Field, JumpAuth, JumpHost, Protocol, SftpAuth, SftpProfile, SmbAuth, SmbProfile,
+    DriveChoice, Field, JumpAuth, JumpHost, MIB, Persistence, Problem, Protocol, RamProfile,
+    SftpAuth, SftpProfile, SmbAuth, SmbProfile,
 };
 
 const PATIENCE: Duration = Duration::from_secs(10);
@@ -32,6 +33,7 @@ const PATIENCE: Duration = Duration::from_secs(10);
 /// A profile name, and what was in the dialog.
 type Tested = (String, Vec<(SecretSlot, String)>);
 type LockedChange = (&'static str, fn(&mut Profile));
+type RamChange<'a> = (&'static str, Box<dyn Fn(&mut RamProfile) + 'a>);
 
 /// What the next call of `MountBackend::mount` does.
 enum NextMount {
@@ -339,6 +341,31 @@ impl DriveLetters for Letters {
     }
 }
 
+/// What a PC with 16 GiB says, until a test says otherwise, and the RAM disks' images by profile.
+struct Ram {
+    physical_memory: Mutex<Option<u64>>,
+    images: Mutex<HashMap<Uuid, u64>>,
+}
+
+impl Default for Ram {
+    fn default() -> Self {
+        Self {
+            physical_memory: Mutex::new(Some(16 << 30)),
+            images: Mutex::new(HashMap::new()),
+        }
+    }
+}
+
+impl RamDisks for Ram {
+    fn physical_memory(&self) -> Option<u64> {
+        *self.physical_memory.lock().unwrap()
+    }
+
+    fn image_used(&self, profile: &Profile) -> Option<u64> {
+        self.images.lock().unwrap().get(&profile.id).copied()
+    }
+}
+
 /// A [`MemorySecretStore`] that can be told to fail.
 #[derive(Default)]
 struct Secrets {
@@ -414,6 +441,7 @@ struct World {
     mock: Arc<Mock>,
     secrets: Arc<Secrets>,
     letters: Arc<Letters>,
+    ram: Arc<Ram>,
     manager: MountManager,
     events: broadcast::Receiver<MountEvent>,
 }
@@ -444,12 +472,14 @@ fn world_from(folder: TempDir) -> World {
     let mock = Arc::new(Mock::default());
     let secrets = Arc::new(Secrets::default());
     let letters = Arc::new(Letters::default());
+    let ram = Arc::new(Ram::default());
     let manager = MountManager::new(ManagerParts {
         store,
         factory: Arc::new(MockFactory(Arc::clone(&mock))),
         secrets: Arc::clone(&secrets) as _,
         letters: Arc::clone(&letters) as _,
         prompter: Arc::new(NoPrompts(Arc::clone(&mock))),
+        ram: Arc::clone(&ram) as _,
     });
     let events = manager.subscribe();
     *mock.watcher.lock().unwrap() = Some(manager.subscribe());
@@ -458,6 +488,7 @@ fn world_from(folder: TempDir) -> World {
         mock,
         secrets,
         letters,
+        ram,
         manager,
         events,
     }
@@ -2183,6 +2214,246 @@ async fn two_saves_at_once_cannot_both_take_a_name() {
     assert_eq!(world.in_the_file().profiles.len(), 1);
 }
 
+// RAM disks (M5-04).
+
+fn a_ram_disk(name: &str, size_mib: u64) -> Profile {
+    Profile::new(name, Protocol::Ram(RamProfile::new(size_mib)))
+}
+
+fn ram_mut(profile: &mut Profile) -> &mut RamProfile {
+    let Protocol::Ram(ram) = &mut profile.protocol else {
+        panic!("not RAM");
+    };
+    ram
+}
+
+fn refused_fields(result: Result<(), ProfileChangeError>) -> Vec<(Field, Problem)> {
+    let Err(ProfileChangeError::Invalid(errors)) = result else {
+        panic!("{result:?}");
+    };
+    errors
+        .iter()
+        .map(|error| (error.field, error.problem))
+        .collect()
+}
+
+#[tokio::test]
+async fn a_ram_disk_is_saved_and_can_be_mounted() {
+    let mut world = world(Vec::new());
+    let mut profile = a_ram_disk("Scratch", 4096);
+    ram_mut(&mut profile).persistence = Persistence::Snapshot {
+        every_mins: Some(30),
+    };
+    let id = profile.id;
+
+    world
+        .manager
+        .save(profile.clone(), Vec::new())
+        .await
+        .unwrap();
+
+    assert_eq!(world.profile_in_the_file(id), profile);
+    world.mounted(id).await;
+}
+
+/// FR-RAM-02's acceptance, through Save: 81% of this PC's memory cannot be saved.
+#[tokio::test]
+async fn a_ram_disk_larger_than_this_pc_allows_is_not_saved() {
+    let world = world(Vec::new());
+
+    let refused = world
+        .manager
+        .save(a_ram_disk("Scratch", 16 * 1024 * 81 / 100), Vec::new())
+        .await;
+
+    assert_eq!(
+        refused_fields(refused),
+        [(
+            Field::Size,
+            Problem::SizeOutOfRange {
+                max_mib: Some(13_107)
+            }
+        )]
+    );
+    assert!(world.in_the_file().profiles.is_empty());
+}
+
+/// Spec §6.1: a profile from a PC with more memory loads, is marked, and waits for a smaller size.
+#[tokio::test]
+async fn a_ram_disk_from_a_bigger_pc_is_not_mounted_until_it_is_made_smaller() {
+    let profile = a_ram_disk("Scratch", 20_000);
+    let id = profile.id;
+    let mut world = world(vec![profile.clone()]);
+
+    let refused = world.manager.mount(id).await;
+
+    let Err(MountRefused::Invalid(errors)) = refused else {
+        panic!("{refused:?}");
+    };
+    assert_eq!(errors[0].field, Field::Size);
+    let mut smaller = profile;
+    ram_mut(&mut smaller).size_mib = 8192;
+    world.manager.save(smaller, Vec::new()).await.unwrap();
+    world.mounted(id).await;
+}
+
+#[tokio::test]
+async fn with_the_memory_unknown_any_size_from_16_mib_is_saved() {
+    let world = world(Vec::new());
+    *world.ram.physical_memory.lock().unwrap() = None;
+
+    let saved = world
+        .manager
+        .save(a_ram_disk("Big", 1 << 30), Vec::new())
+        .await;
+
+    assert!(saved.is_ok(), "{saved:?}");
+}
+
+/// FR-RAM-11: changing the size waits for the next mount, and an image is never cut to fit.
+#[tokio::test]
+async fn a_ram_disk_shrinks_only_to_what_its_image_holds() {
+    let profile = a_ram_disk("Scratch", 4096);
+    let id = profile.id;
+    let world = world(vec![profile.clone()]);
+    world.ram.images.lock().unwrap().insert(id, 2048 * MIB + 1);
+
+    let mut smaller = profile.clone();
+    ram_mut(&mut smaller).size_mib = 2048;
+    let refused = world.manager.save(smaller.clone(), Vec::new()).await;
+    assert_eq!(
+        refused_fields(refused),
+        [(
+            Field::Size,
+            Problem::SizeBelowImage {
+                used: 2048 * MIB + 1
+            }
+        )]
+    );
+    assert_eq!(world.profile_in_the_file(id), profile);
+
+    ram_mut(&mut smaller).size_mib = 2049;
+    world
+        .manager
+        .save(smaller.clone(), Vec::new())
+        .await
+        .unwrap();
+    assert_eq!(world.profile_in_the_file(id), smaller);
+}
+
+/// The image is the saved profile's: one that only now becomes a RAM disk has none.
+#[tokio::test]
+async fn a_new_ram_disk_has_no_image_to_fit() {
+    let world = world(Vec::new());
+    let profile = a_ram_disk("Scratch", 64);
+    world.ram.images.lock().unwrap().insert(profile.id, 1 << 40);
+
+    let saved = world.manager.save(profile, Vec::new()).await;
+
+    assert!(saved.is_ok(), "{saved:?}");
+}
+
+/// FR-RAM-11: size, persistence, folder and *Show as network drive* are locked while mounted, and
+/// apply at the next mount.
+#[tokio::test]
+async fn a_mounted_ram_disks_size_and_mode_wait_for_the_next_mount() {
+    let profile = a_ram_disk("Scratch", 4096);
+    let id = profile.id;
+    let mut world = world(vec![profile.clone()]);
+    let dir = TempDir::new().unwrap();
+    let changes: Vec<RamChange<'_>> = vec![
+        ("size", Box::new(|ram| ram.size_mib = 8192)),
+        (
+            "persistence",
+            Box::new(|ram| ram.persistence = Persistence::Snapshot { every_mins: None }),
+        ),
+        (
+            "image folder",
+            Box::new(|ram| ram.image_dir = Some(dir.path().to_path_buf())),
+        ),
+        ("network drive", Box::new(|ram| ram.network_drive = true)),
+    ];
+    world.mounted(id).await;
+
+    for (what, change) in &changes {
+        let mut changed = profile.clone();
+        change(ram_mut(&mut changed));
+        let refused = world.manager.save(changed, Vec::new()).await;
+        assert!(
+            matches!(refused, Err(ProfileChangeError::ConnectionFieldsLocked)),
+            "{what}: {refused:?}"
+        );
+    }
+    let mut renamed = profile.clone();
+    renamed.name = "Scratch 2".to_owned();
+    world.manager.save(renamed, Vec::new()).await.unwrap();
+
+    world.unmounted(id).await;
+    for (what, change) in &changes {
+        let mut changed = world.profile_in_the_file(id);
+        change(ram_mut(&mut changed));
+        let saved = world.manager.save(changed.clone(), Vec::new()).await;
+        assert!(saved.is_ok(), "{what}: {saved:?}");
+        assert_eq!(world.profile_in_the_file(id), changed, "{what}");
+    }
+}
+
+/// FR-RAM-08: not on a letter a drive holds now, nor one a profile prefers, and Save looks at the
+/// folder.
+#[tokio::test]
+async fn a_ram_disks_image_folder_is_checked_on_save() {
+    let mut other = named("Production");
+    other.drive = DriveChoice::Letter(letter('M'));
+    let mounted = named("Auto");
+    let mounted_id = mounted.id;
+    let mut world = world(vec![other, mounted]);
+    world.mounted(mounted_id).await;
+    let held = world.manager.held_letters()[0];
+    let with_folder = |dir: &str| {
+        let mut profile = a_ram_disk("Scratch", 64);
+        ram_mut(&mut profile).image_dir = Some(PathBuf::from(dir));
+        profile
+    };
+
+    for dir in [r"M:\images".to_owned(), format!(r"{held}\images")] {
+        let refused = world.manager.save(with_folder(&dir), Vec::new()).await;
+        assert_eq!(
+            refused_fields(refused),
+            [(Field::ImageFolder, Problem::FolderOnDriveMount)],
+            "{dir}"
+        );
+    }
+    let gone = world.folder.path().join("gone");
+    let refused = world
+        .manager
+        .save(with_folder(gone.to_str().unwrap()), Vec::new())
+        .await;
+    assert_eq!(
+        refused_fields(refused),
+        [(Field::ImageFolder, Problem::FolderMissing)]
+    );
+
+    let there = world.folder.path().to_str().unwrap().to_owned();
+    let saved = world.manager.save(with_folder(&there), Vec::new()).await;
+    assert!(saved.is_ok(), "{saved:?}");
+}
+
+#[tokio::test]
+async fn a_ram_disk_keeps_no_secret() {
+    let world = world(Vec::new());
+    let profile = a_ram_disk("Scratch", 64);
+    let id = profile.id;
+
+    world
+        .manager
+        .save(profile, typed(SecretSlot::Password, "typed"))
+        .await
+        .unwrap();
+
+    assert_eq!(world.secrets.get(id, SecretSlot::Password), None);
+    assert!(world.secrets.inner.is_empty());
+}
+
 /// FR-PROF-08's list, field by field.
 fn locked_changes() -> Vec<LockedChange> {
     vec![
@@ -2798,6 +3069,7 @@ async fn remember_is_only_ticked_for_a_secret_that_was_stored() {
         secrets: Arc::clone(&secrets) as _,
         letters: Arc::new(Letters::default()),
         prompter: Arc::new(NoPrompts(Arc::clone(&mock))),
+        ram: Arc::new(Ram::default()),
     });
     let mut events = manager.subscribe();
 

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! What Save and Delete do to the file and to the secrets (spec §6.2, FR-PROF-04, FR-PROF-07,
-//! FR-PROF-08). Everything here blocks, so it runs off the async worker threads.
+//! FR-PROF-08, FR-RAM-11). Everything here blocks, so it runs off the async worker threads.
 //!
 //! Secrets are deleted before the file changes. If the file then cannot be written, the worst that
 //! has happened is a question at the next mount, and trying again works. The other way round, a
@@ -14,18 +14,21 @@ use uuid::Uuid;
 use super::{ProfileChangeError, Shared};
 use crate::config::UnreadableProfile;
 use crate::profile::{
-    JumpAuth, Profile, Protocol, SftpAuth, SmbAuth, read_key_head, validate_profile,
+    JumpAuth, Profile, Protocol, SftpAuth, SmbAuth, Surroundings, probe_image_dir, read_key_head,
+    validate_profile,
 };
 
 /// What FR-PROF-08 locks while a profile is in use. `cache_ttl_secs` and `keepalive_secs` are in the
-/// protocol too: the drive took them when it started, so changing them could only mislead.
+/// protocol too: the drive took them when it started, so changing them could only mislead. So are a
+/// RAM disk's size, persistence, image folder and *Show as network drive*, which therefore apply at
+/// the next mount (FR-RAM-11).
 fn connection_changed(old: &Profile, new: &Profile) -> bool {
     old.protocol != new.protocol || old.drive != new.drive || old.read_only != new.read_only
 }
 
 /// The secrets this profile says it has. Nothing else may stay in the store (spec §6.2), and *Ask
 /// each time* never has any (FR-SSH-05), nor has *Current Windows user* (FR-SMB-02), nor NFS, whose
-/// AUTH_SYS has no secret.
+/// AUTH_SYS has no secret, nor a RAM disk.
 fn may_keep(profile: &Profile, slot: SecretSlot) -> bool {
     match (&profile.protocol, slot) {
         (Protocol::Sftp(sftp), SecretSlot::Password) => {
@@ -38,7 +41,9 @@ fn may_keep(profile: &Profile, slot: SecretSlot) -> bool {
             smb.auth == SmbAuth::Password { remember: true }
         }
         (_, SecretSlot::JumpPassword) => jump_uses_a_password(profile),
-        (Protocol::Smb(_), SecretSlot::Passphrase) | (Protocol::Nfs(_), _) => false,
+        (Protocol::Smb(_), SecretSlot::Passphrase) | (Protocol::Nfs(_) | Protocol::Ram(_), _) => {
+            false
+        }
     }
 }
 
@@ -48,7 +53,7 @@ fn jump_uses_a_password(profile: &Profile) -> bool {
             sftp.jump.as_ref().map(|jump| &jump.auth),
             Some(JumpAuth::Password)
         ),
-        Protocol::Smb(_) | Protocol::Nfs(_) => false,
+        Protocol::Smb(_) | Protocol::Nfs(_) | Protocol::Ram(_) => false,
     }
 }
 
@@ -80,7 +85,19 @@ pub(super) fn save(
     if locked && old.is_some_and(|old| connection_changed(old, profile)) {
         return Err(ProfileChangeError::ConnectionFieldsLocked);
     }
-    let validation = validate_profile(profile, &config.profiles, &read_key_head);
+    // A RAM disk may not shrink below what its image holds, which is where the saved profile says.
+    let image_used = old
+        .filter(|old| matches!(old.protocol, Protocol::Ram(_)))
+        .and_then(|old| shared.ram.image_used(old));
+    let held_letters = shared.allocator.held();
+    let surroundings = Surroundings {
+        read_key: &read_key_head,
+        probe_folder: &probe_image_dir,
+        physical_memory: shared.ram.physical_memory(),
+        image_used,
+        held_letters: &held_letters,
+    };
+    let validation = validate_profile(profile, &config.profiles, &surroundings);
     if !validation.errors.is_empty() {
         return Err(ProfileChangeError::Invalid(validation.errors));
     }
@@ -201,7 +218,9 @@ fn has_use_for(profile: &Profile, slot: SecretSlot) -> bool {
         }
         (Protocol::Smb(smb), SecretSlot::Password) => matches!(smb.auth, SmbAuth::Password { .. }),
         (_, SecretSlot::JumpPassword) => jump_uses_a_password(profile),
-        (Protocol::Smb(_), SecretSlot::Passphrase) | (Protocol::Nfs(_), _) => false,
+        (Protocol::Smb(_), SecretSlot::Passphrase) | (Protocol::Nfs(_) | Protocol::Ram(_), _) => {
+            false
+        }
     }
 }
 
@@ -221,6 +240,6 @@ const fn tick_remember(profile: &mut Profile, slot: SecretSlot) {
                 *remember = true;
             }
         }
-        Protocol::Nfs(_) => {}
+        Protocol::Nfs(_) | Protocol::Ram(_) => {}
     }
 }

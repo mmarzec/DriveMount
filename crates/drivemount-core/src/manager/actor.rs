@@ -268,7 +268,8 @@ impl Actor {
         let config = store.config();
         let profile = config.profiles.iter().find(|p| p.id == self.id);
         let profile = profile.ok_or(MountRefused::UnknownProfile)?;
-        let invalid = config.invalid_profiles();
+        // A RAM disk larger than this PC allows waits for its size to be lowered (spec §6.1).
+        let invalid = config.invalid_profiles(self.shared.ram.physical_memory());
         if let Some((_, errors)) = invalid.into_iter().find(|(id, _)| *id == self.id) {
             return Err(MountRefused::Invalid(errors));
         }

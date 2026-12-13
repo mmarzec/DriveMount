@@ -2,6 +2,21 @@
 
 Notes for the next session: decisions, open issues and anything half-done. Newest first.
 
+## 2026-12-13: M5-04 RAM disk profile and configuration
+
+**Status: done; M5-04 ticked, on branch `feat/m5-04-ram-profile` (not merged).** `fmt`, `clippy --workspace --all-targets -D warnings`, `cargo deny`, the SPDX check and `cargo test --workspace` (1,419 passed, 215 ignored as before) pass.
+
+- **Model:** `Protocol::Ram(RamProfile { size_mib, persistence, image_dir, network_drive })` with `Persistence::{None, Snapshot { every_mins: Option<u32> }, Continuous { delay_ms }}`. `image_dir` is `Option<PathBuf>` (`None` = the default folder, `default_image_dir`/`image_dir_or_default`). A RAM profile's `read_only` and `auto_reconnect` are always false (`Profile::new` sets that); the record has no keys for them.
+- **Rules** (`profile/validate/ram.rs`): size 16 MiB to 80% of physical memory (`max_ram_mib`, rounded down to a MiB), warning above 50% (`Validation::size_warning`, only when the size is allowed), not below what the saved image holds; timer 5–1440; continuous refused (`ContinuousNotYet`); image folder a full path of a drive or share, not `\\?\`/`\\.\`, not on a letter any profile prefers (its own included) or any drive holds, not under `\\drivemount\`, and only then probed (exists, a temp file can be made). Messages are spec §7.3's; `{max}` is shown rounded down ("12.7 GB"), what an image holds rounded up.
+- **`Surroundings`** replaces `validate_profile`'s key reader: key reader, folder probe, physical memory, the image's size and the held letters. `Surroundings::keys_only` is what loading uses (no folder looked at, as with key files). `Config::invalid_profiles` now takes the physical memory, so a disk copied from a bigger PC is marked and the actor refuses to mount it.
+- **Manager:** `ManagerParts.ram: Arc<dyn RamDisks>` (`physical_memory`, `image_used`). Save checks the folder against `allocator.held()` and the image of the *saved* profile. Size, persistence, folder and *Show as network drive* are in the protocol, so FR-PROF-08's lock already covers them (FR-RAM-11). RAM profiles keep no secret.
+- **Config:** `RamRecord` with spec §6.1's keys in its order; `save_every_mins` (0 = no timer) and `save_delay_ms` (M6's, default 1000) stay in the file while another mode is chosen, as `key_path` does. Spec §6.1 now says so. `SaveError::PathNotText`'s text no longer says "key file".
+- **Windows:** `drivemount_win::memory::physical()` (`GlobalMemoryStatusEx`). The app's `SystemRamDisks::image_used` returns `None` until M5-07 can read an image.
+- **App, until M5-05/06:** a RAM profile (only from a hand-edited file) lists as "RAM" with its size; mounting it fails with E-INTERNAL "this DriveMount cannot mount RAM disks yet"; the dialog changes only its name, letter and *Mount on start* and keeps the rest. The form's check passes the PC's memory but takes image folders as there (M5-06 probes them off the UI thread, as key files are).
+- **v0.3.0 reading a RAM profile** (the plan's "older DriveMount" check), done once in a scratch worktree of tag `v0.3.0` with a throw-away test: the file loads writable, the SFTP profile is usable, the RAM profile is listed as unreadable, and after a Save its entry has every key and value it had (written in sorted key order, as v0.3.0 writes any unreadable entry). The worktree and test were deleted afterwards.
+- **Left for later:** moving `<id>.dmram` when the folder changes and deleting images with the profile (M5-07/M5-08, spec §6.5); the form's boxes and parsing of "4 GB" (M5-06).
+- **Next:** M5-05 (backend) once M5-03 and this are merged, or M5-07 (image).
+
 ## 2026-12-12: M5-03 `RamFs` (crate `drivemount-ram`)
 
 **Status: done; M5-03 ticked, on branch `feat/m5-03-ramfs` (not merged).** `fmt`, `clippy --workspace --all-targets -D warnings`, `cargo deny` and the SPDX check pass; `cargo test -p drivemount-ram` runs 42 tests in about 30 s (debug). The M5-01 speed rows through a drive hold (see *Through a drive*), after two fixes the drive run found.

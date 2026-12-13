@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use drivemount_vfs::{DriveLetter, MemorySecretStore};
 use proptest::prelude::*;
@@ -8,8 +8,8 @@ use tempfile::TempDir;
 
 use super::*;
 use crate::profile::{
-    DriveChoice, Field, JumpAuth, JumpHost, NfsProfile, Problem, Protocol, SftpAuth, SftpProfile,
-    SmbAuth, SmbProfile,
+    DriveChoice, Field, JumpAuth, JumpHost, NfsProfile, Persistence, Problem, Protocol, RamProfile,
+    SftpAuth, SftpProfile, SmbAuth, SmbProfile,
 };
 
 const ID_A: &str = "6f1c2c1e-4d0b-4c55-9a51-7d8a1c3b2e10";
@@ -211,6 +211,47 @@ fn an_smb_entry(id: &str, name: &str, more: &str) -> String {
         "[[profiles]]\nid = \"{id}\"\nname = \"{name}\"\nprotocol = \"smb\"\nserver = \"nas\"\n\
          share = \"media\"\nauth = \"windows\"\n{more}\n"
     )
+}
+
+/// Spec §6.1's RAM disk example, a key to a line.
+const RAM_EXAMPLE: &str = r#"
+schema_version = 1
+
+[[profiles]]
+id              = "33333333-4444-4555-8666-777777777777"
+name            = "Scratch"
+protocol        = "ram"
+size_mib        = 4096
+persistence     = "snapshot"     # none | snapshot | continuous (M6)
+save_every_mins = 0              # snapshot only: 0 = only at unmount and the other triggers; else 5..=1440
+image_dir       = ""             # "" = %LOCALAPPDATA%\DriveMount\ramdisks\<id>\
+network_drive   = false          # Advanced: Show as network drive (OD-7)
+drive_letter    = "R"
+mount_on_start  = true
+"#;
+
+fn a_ram_entry(id: &str, name: &str, more: &str) -> String {
+    format!(
+        "[[profiles]]\nid = \"{id}\"\nname = \"{name}\"\nprotocol = \"ram\"\nsize_mib = 64\n{more}\n"
+    )
+}
+
+fn a_ram_disk(name: &str) -> Profile {
+    Profile::new(name, Protocol::Ram(RamProfile::new(64)))
+}
+
+fn ram(profile: &Profile) -> &RamProfile {
+    let Protocol::Ram(ram) = &profile.protocol else {
+        panic!("not RAM");
+    };
+    ram
+}
+
+fn ram_mut(profile: &mut Profile) -> &mut RamProfile {
+    let Protocol::Ram(ram) = &mut profile.protocol else {
+        panic!("not RAM");
+    };
+    ram
 }
 
 fn a_profile_entry(id: &str, name: &str, more: &str) -> String {
@@ -448,6 +489,34 @@ fn any_nfs() -> impl Strategy<Value = NfsProfile> {
         )
 }
 
+fn any_ram() -> impl Strategy<Value = RamProfile> {
+    // The file writes no timer as 0, so the model never holds `Some(0)` from it.
+    let persistence = prop_oneof![
+        Just(Persistence::None),
+        Just(Persistence::Snapshot { every_mins: None }),
+        (1..=u32::MAX).prop_map(|mins| Persistence::Snapshot {
+            every_mins: Some(mins)
+        }),
+        any::<u32>().prop_map(|delay_ms| Persistence::Continuous { delay_ms }),
+    ];
+    // Nor an empty folder: that is the default.
+    let image_dir = prop_oneof![Just(None), ".+".prop_map(|dir| Some(PathBuf::from(dir)))];
+    (
+        0..=i64::MAX.cast_unsigned(),
+        persistence,
+        image_dir,
+        any::<bool>(),
+    )
+        .prop_map(
+            |(size_mib, persistence, image_dir, network_drive)| RamProfile {
+                size_mib,
+                persistence,
+                image_dir,
+                network_drive,
+            },
+        )
+}
+
 fn any_profile() -> impl Strategy<Value = Profile> {
     let values = 0..=i64::MAX.cast_unsigned();
     let drive = prop_oneof![
@@ -484,6 +553,7 @@ fn any_profile() -> impl Strategy<Value = Profile> {
         sftp,
         any_smb().prop_map(Protocol::Smb),
         any_nfs().prop_map(Protocol::Nfs),
+        any_ram().prop_map(Protocol::Ram),
     ];
     (
         any::<u128>(),
@@ -493,14 +563,19 @@ fn any_profile() -> impl Strategy<Value = Profile> {
         any::<[bool; 3]>(),
     )
         .prop_map(
-            |(id, name, protocol, drive, [read_only, mount_on_start, auto_reconnect])| Profile {
-                id: Uuid::from_u128(id),
-                name,
-                protocol,
-                drive,
-                read_only,
-                mount_on_start,
-                auto_reconnect,
+            |(id, name, protocol, drive, [read_only, mount_on_start, auto_reconnect])| {
+                // A RAM disk is never read-only and never reconnects, and the file has no keys for
+                // them.
+                let is_ram = matches!(protocol, Protocol::Ram(_));
+                Profile {
+                    id: Uuid::from_u128(id),
+                    name,
+                    protocol,
+                    drive,
+                    read_only: read_only && !is_ram,
+                    mount_on_start,
+                    auto_reconnect: auto_reconnect && !is_ram,
+                }
             },
         )
 }
@@ -889,7 +964,7 @@ fn the_nfs_example_reads_as_it_says() {
 
     assert_eq!(store.read_only(), None);
     assert!(store.config().unreadable.is_empty());
-    assert!(store.config().invalid_profiles().is_empty());
+    assert!(store.config().invalid_profiles(None).is_empty());
     let profile = &store.config().profiles[0];
     assert_eq!(profile.name, "NAS data");
     assert_eq!(
@@ -962,7 +1037,7 @@ fn an_nfs_profile_needs_only_its_server_and_export() {
     assert_eq!(profile.drive, DriveChoice::Auto);
     assert!(!profile.read_only && !profile.mount_on_start && profile.auto_reconnect);
     assert_eq!(nfs(profile), &NfsProfile::new("nas", "/srv"));
-    assert!(store.config().invalid_profiles().is_empty());
+    assert!(store.config().invalid_profiles(None).is_empty());
 }
 
 #[test]
@@ -1023,7 +1098,7 @@ fn an_nfs_profile_that_breaks_a_rule_is_loaded_and_marked() {
         .replace("server = \"nas\"", "server = \"n as\"");
     let store = Folder::with(a_file(&[entry])).open();
 
-    let invalid = store.config().invalid_profiles();
+    let invalid = store.config().invalid_profiles(None);
     let [(_, errors)] = invalid.as_slice() else {
         panic!("{invalid:?}");
     };
@@ -1049,7 +1124,7 @@ fn the_smb_example_reads_as_it_says() {
 
     assert_eq!(store.read_only(), None);
     assert!(store.config().unreadable.is_empty());
-    assert!(store.config().invalid_profiles().is_empty());
+    assert!(store.config().invalid_profiles(None).is_empty());
     let profile = &store.config().profiles[0];
     assert_eq!(profile.id, Uuid::parse_str(ID_B).unwrap());
     assert_eq!(profile.name, "NAS media");
@@ -1137,7 +1212,7 @@ fn an_smb_profile_needs_only_its_server_share_and_login_method() {
         smb(profile),
         &SmbProfile::new("nas", "media", "", SmbAuth::WindowsUser)
     );
-    assert!(store.config().invalid_profiles().is_empty());
+    assert!(store.config().invalid_profiles(None).is_empty());
 }
 
 #[test]
@@ -1251,7 +1326,7 @@ fn an_smb_profile_that_breaks_a_rule_is_loaded_and_marked() {
         .replace("server = \"nas\"", "server = \"::1\"");
     let store = Folder::with(a_file(&[entry])).open();
 
-    let invalid = store.config().invalid_profiles();
+    let invalid = store.config().invalid_profiles(None);
     let [(_, errors)] = invalid.as_slice() else {
         panic!("{invalid:?}");
     };
@@ -1347,7 +1422,7 @@ fn values_that_fit_but_break_a_rule_are_loaded_and_listed() {
 
     assert_eq!(store.read_only(), None);
     assert_eq!(store.config().profiles.len(), 2);
-    let invalid = store.config().invalid_profiles();
+    let invalid = store.config().invalid_profiles(None);
     let [(id, errors)] = &invalid[..] else {
         panic!("expected one: {invalid:?}");
     };
@@ -1364,7 +1439,7 @@ fn a_missing_key_file_is_not_a_problem_on_load_but_a_bad_name_is() {
     let ppk = a_profile_entry(ID_B, "Putty", &key(r"Q:\key.ppk")).replace("agent", "key");
     let folder = Folder::with(a_file(&[missing, ppk]));
 
-    let invalid = folder.open().config().invalid_profiles();
+    let invalid = folder.open().config().invalid_profiles(None);
 
     let [(id, errors)] = &invalid[..] else {
         panic!("expected one: {invalid:?}");
@@ -1378,7 +1453,7 @@ fn a_key_method_without_a_path_is_marked_not_lost() {
     let entry = a_profile_entry(ID_A, "One", "").replace("agent", "key");
     let folder = Folder::with(a_file(&[entry]));
 
-    let invalid = folder.open().config().invalid_profiles();
+    let invalid = folder.open().config().invalid_profiles(None);
 
     assert_eq!(invalid[0].1[0].problem, Problem::KeyFileRequired);
 }
@@ -1390,7 +1465,7 @@ fn two_names_the_same_are_both_listed() {
         a_profile_entry(ID_B, "same", ""),
     ]));
 
-    let invalid = folder.open().config().invalid_profiles();
+    let invalid = folder.open().config().invalid_profiles(None);
 
     assert_eq!(invalid.len(), 2);
     assert_eq!(invalid[0].1[0].problem, Problem::NameTaken);
@@ -1956,4 +2031,255 @@ fn a_remembered_secret_is_not_in_the_file_or_its_backup() {
         SECRET,
         "and it is where it should be"
     );
+}
+
+// RAM disks (M5-04)
+
+#[test]
+fn the_ram_example_reads_as_it_says() {
+    let store = Folder::with(RAM_EXAMPLE).open();
+
+    assert_eq!(store.read_only(), None);
+    assert!(store.config().unreadable.is_empty());
+    assert!(store.config().invalid_profiles(Some(16 << 30)).is_empty());
+    let profile = &store.config().profiles[0];
+    assert_eq!(profile.name, "Scratch");
+    assert_eq!(
+        profile.drive,
+        DriveChoice::Letter(DriveLetter::new('R').unwrap())
+    );
+    assert!(profile.mount_on_start && !profile.read_only && !profile.auto_reconnect);
+    assert_eq!(
+        ram(profile),
+        &RamProfile {
+            size_mib: 4096,
+            persistence: Persistence::Snapshot { every_mins: None },
+            image_dir: None,
+            network_drive: false,
+        }
+    );
+}
+
+#[test]
+fn saving_the_ram_example_keeps_every_value_in_the_order_of_the_spec() {
+    let folder = Folder::with(RAM_EXAMPLE);
+    let mut store = folder.open();
+    let config = store.config().clone();
+    save_with(&mut store, |config| config.settings.notifications = false);
+    store.save(&config).unwrap();
+
+    let before: Table = RAM_EXAMPLE.parse().unwrap();
+    assert_eq!(profile_tables(&folder.table()), profile_tables(&before));
+    let text = folder.text();
+    let keys: Vec<&str> = text
+        .split("[[profiles]]")
+        .nth(1)
+        .unwrap()
+        .lines()
+        .filter_map(|line| line.split_once(" = ").map(|(key, _)| key))
+        .collect();
+    assert_eq!(
+        keys,
+        [
+            "id",
+            "name",
+            "protocol",
+            "size_mib",
+            "persistence",
+            "save_every_mins",
+            "image_dir",
+            "network_drive",
+            "drive_letter",
+            "mount_on_start",
+        ]
+    );
+}
+
+/// Spec §6.1: only the size is needed; it keeps nothing, in the default folder, as a local disk.
+#[test]
+fn a_ram_profile_needs_only_its_size() {
+    let store = Folder::with(a_file(&[a_ram_entry(ID_A, "Bare", "")])).open();
+
+    assert!(store.config().unreadable.is_empty());
+    let profile = &store.config().profiles[0];
+    assert_eq!(profile.drive, DriveChoice::Auto);
+    assert!(!profile.read_only && !profile.mount_on_start && !profile.auto_reconnect);
+    assert_eq!(ram(profile), &RamProfile::new(64));
+    assert!(store.config().invalid_profiles(Some(16 << 30)).is_empty());
+}
+
+#[test]
+fn every_persistence_and_a_chosen_folder_come_back() {
+    let cases = [
+        ("persistence = \"none\"", Persistence::None),
+        (
+            "persistence = \"snapshot\"",
+            Persistence::Snapshot { every_mins: None },
+        ),
+        (
+            "persistence = \"snapshot\"\nsave_every_mins = 30",
+            Persistence::Snapshot {
+                every_mins: Some(30),
+            },
+        ),
+        (
+            "persistence = \"continuous\"",
+            Persistence::Continuous { delay_ms: 1000 },
+        ),
+        (
+            "persistence = \"continuous\"\nsave_delay_ms = 250",
+            Persistence::Continuous { delay_ms: 250 },
+        ),
+    ];
+    for (keys, persistence) in cases {
+        let entry = a_ram_entry(
+            ID_A,
+            "R",
+            &format!("{keys}\nimage_dir = 'D:\\images'\nnetwork_drive = true"),
+        );
+        let store = Folder::with(a_file(&[entry])).open();
+        let disk = ram(&store.config().profiles[0]);
+        assert_eq!(disk.persistence, persistence, "{keys}");
+        assert_eq!(disk.image_dir, Some(PathBuf::from(r"D:\images")));
+        assert!(disk.network_drive);
+    }
+}
+
+#[test]
+fn a_ram_entry_the_model_cannot_hold_is_kept_as_it_was() {
+    let cases = [
+        a_ram_entry(ID_A, "No size", "").replace("size_mib = 64\n", ""),
+        a_ram_entry(ID_A, "Negative", "").replace("64", "-1"),
+        a_ram_entry(ID_A, "Text", "").replace("64", "\"4 GB\""),
+        a_ram_entry(ID_A, "Mode", "persistence = \"log\""),
+        a_ram_entry(ID_A, "Timer", "save_every_mins = -5"),
+        a_ram_entry(ID_A, "Folder", "image_dir = 5"),
+        a_ram_entry(ID_A, "Flag", "network_drive = \"yes\""),
+    ];
+    for entry in cases {
+        let folder = Folder::with(a_file(std::slice::from_ref(&entry)));
+        let mut store = folder.open();
+        assert!(store.config().profiles.is_empty(), "{entry}");
+        assert_eq!(store.config().unreadable.len(), 1, "{entry}");
+
+        let before = profile_tables(&entry.parse().unwrap());
+        save_with(&mut store, |config| config.settings.notifications = false);
+        assert_eq!(profile_tables(&folder.table()), before, "{entry}");
+    }
+}
+
+/// As `key_path` is for an auth method with no use for it.
+#[test]
+fn the_timer_and_the_delay_stay_in_the_file_while_another_mode_is_chosen() {
+    let entry = a_ram_entry(
+        ID_A,
+        "R",
+        "persistence = \"snapshot\"\nsave_every_mins = 30\nsave_delay_ms = 250",
+    );
+    let folder = Folder::with(a_file(&[entry]));
+    let mut store = folder.open();
+
+    save_with(&mut store, |config| {
+        ram_mut(&mut config.profiles[0]).persistence = Persistence::None;
+    });
+    let entry = &profile_tables(&folder.table())[0];
+    assert_eq!(entry["persistence"].as_str(), Some("none"));
+    assert_eq!(entry["save_every_mins"].as_integer(), Some(30));
+    assert_eq!(entry["save_delay_ms"].as_integer(), Some(250));
+
+    save_with(&mut store, |config| {
+        ram_mut(&mut config.profiles[0]).persistence = Persistence::Snapshot { every_mins: None };
+    });
+    let entry = &profile_tables(&folder.table())[0];
+    assert_eq!(
+        entry["save_every_mins"].as_integer(),
+        Some(0),
+        "the timer is off"
+    );
+    assert_eq!(entry["save_delay_ms"].as_integer(), Some(250));
+}
+
+#[test]
+fn a_profile_that_becomes_a_ram_disk_keeps_only_its_unknown_keys() {
+    let entry = an_nfs_entry(ID_A, "Was NFS", "future = 1\nread_only = true");
+    let folder = Folder::with(a_file(&[entry]));
+    let mut store = folder.open();
+
+    save_with(&mut store, |config| {
+        let profile = &mut config.profiles[0];
+        profile.protocol = a_ram_disk("x").protocol;
+        profile.read_only = false;
+        profile.auto_reconnect = false;
+    });
+    let entry = &profile_tables(&folder.table())[0];
+    assert_eq!(entry["protocol"].as_str(), Some("ram"));
+    assert_eq!(entry["future"].as_integer(), Some(1));
+    for gone in [
+        "server",
+        "export",
+        "uid",
+        "reserved_port",
+        "read_only",
+        "auto_reconnect",
+        "cache_ttl_secs",
+    ] {
+        assert!(!entry.contains_key(gone), "{gone}");
+    }
+
+    save_with(&mut store, |config| {
+        config.profiles[0].protocol = an_export("x").protocol;
+    });
+    let entry = &profile_tables(&folder.table())[0];
+    assert_eq!(entry["future"].as_integer(), Some(1));
+    for gone in ["size_mib", "persistence", "image_dir", "network_drive"] {
+        assert!(!entry.contains_key(gone), "{gone}");
+    }
+}
+
+/// Spec §6.1: a profile copied from a PC with more memory loads and is marked; so is continuous
+/// mode, from a newer DriveMount.
+#[test]
+fn a_ram_profile_that_breaks_a_rule_is_loaded_and_marked() {
+    let entry = a_ram_entry(
+        ID_A,
+        "R",
+        "persistence = \"continuous\"\nimage_dir = 'images'",
+    )
+    .replace("size_mib = 64", "size_mib = 32768");
+    let store = Folder::with(a_file(&[entry])).open();
+
+    assert!(store.config().unreadable.is_empty());
+    let invalid = store.config().invalid_profiles(Some(16 << 30));
+    let [(_, errors)] = invalid.as_slice() else {
+        panic!("{invalid:?}");
+    };
+    let marked: Vec<_> = errors
+        .iter()
+        .map(|error| (error.field, error.problem))
+        .collect();
+    assert_eq!(
+        marked,
+        [
+            (
+                Field::Size,
+                Problem::SizeOutOfRange {
+                    max_mib: Some(13_107)
+                }
+            ),
+            (Field::Persistence, Problem::ContinuousNotYet),
+            (Field::ImageFolder, Problem::FolderNotFull),
+        ]
+    );
+    let on_a_bigger_pc = store.config().invalid_profiles(Some(64 << 30));
+    assert_eq!(on_a_bigger_pc[0].1.len(), 2, "the size fits there");
+}
+
+/// Reading the file looks at no folder: one on a disk that is not plugged in is not a broken
+/// profile. A mount finds that out (FR-RAM-07).
+#[test]
+fn loading_does_not_look_at_the_image_folder() {
+    let entry = a_ram_entry(ID_A, "R", r"image_dir = 'Q:\not\plugged\in'");
+    let store = Folder::with(a_file(&[entry])).open();
+
+    assert!(store.config().invalid_profiles(None).is_empty());
 }

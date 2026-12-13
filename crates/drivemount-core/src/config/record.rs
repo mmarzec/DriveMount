@@ -14,9 +14,9 @@ use uuid::Uuid;
 
 use super::SaveError;
 use crate::profile::{
-    DEFAULT_CACHE_TTL_SECS, DEFAULT_KEEPALIVE_SECS, DEFAULT_NFS_ID, DEFAULT_PORT,
-    DEFAULT_REMOTE_PATH, DriveChoice, JumpAuth, JumpHost, NfsProfile, Profile, Protocol, SftpAuth,
-    SftpProfile, SmbAuth, SmbProfile, parse_drive,
+    DEFAULT_CACHE_TTL_SECS, DEFAULT_CONTINUOUS_DELAY_MS, DEFAULT_KEEPALIVE_SECS, DEFAULT_NFS_ID,
+    DEFAULT_PORT, DEFAULT_REMOTE_PATH, DriveChoice, JumpAuth, JumpHost, NfsProfile, Persistence,
+    Profile, Protocol, RamProfile, SftpAuth, SftpProfile, SmbAuth, SmbProfile, parse_drive,
 };
 
 const AUTO: &str = "auto";
@@ -31,6 +31,8 @@ pub(super) enum ProfileRecord {
     Smb(SmbRecord),
     /// `protocol = "nfs"`.
     Nfs(NfsRecord),
+    /// `protocol = "ram"` (M5-04).
+    Ram(RamRecord),
 }
 
 /// Only `protocol`, to know which record to read.
@@ -137,12 +139,50 @@ pub(super) struct NfsRecord {
     extra: Table,
 }
 
+/// The keys of spec §6.1's RAM disk example. It has no `read_only` or `auto_reconnect`: a RAM disk is
+/// neither (FR-RAM-01, FR-RAM-12), so a file that has them keeps them as unknown keys.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(super) struct RamRecord {
+    id: Uuid,
+    name: String,
+    protocol: ProtocolRecord,
+    size_mib: u64,
+    #[serde(default = "default_persistence")]
+    persistence: PersistenceRecord,
+    /// `snapshot`'s timer, 0 for none. Kept for a mode that has no use for it, as `key_path` is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    save_every_mins: Option<u32>,
+    /// `continuous`'s delay (M6, OD-11). Kept for a mode that has no use for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    save_delay_ms: Option<u32>,
+    /// Empty is the default folder (OD-8).
+    #[serde(default)]
+    image_dir: String,
+    #[serde(default)]
+    network_drive: bool,
+    #[serde(default = "default_drive")]
+    drive_letter: String,
+    #[serde(default)]
+    mount_on_start: bool,
+    #[serde(flatten)]
+    extra: Table,
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 enum ProtocolRecord {
     Sftp,
     Smb,
     Nfs,
+    Ram,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum PersistenceRecord {
+    None,
+    Snapshot,
+    Continuous,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -213,6 +253,10 @@ const fn default_nfs_id() -> u32 {
     DEFAULT_NFS_ID
 }
 
+const fn default_persistence() -> PersistenceRecord {
+    PersistenceRecord::None
+}
+
 /// Puts the values in `extra` back as they are in the table it was read from. `flatten` buffers them
 /// on the way, and a date does not survive that: it comes out as a table.
 fn restore_exact_values(extra: &mut Table, raw: &Table) {
@@ -235,6 +279,7 @@ impl ProfileRecord {
             ProtocolRecord::Sftp => Self::Sftp(SftpRecord::read(raw)?),
             ProtocolRecord::Smb => Self::Smb(SmbRecord::read(raw)?),
             ProtocolRecord::Nfs => Self::Nfs(NfsRecord::read(raw)?),
+            ProtocolRecord::Ram => Self::Ram(RamRecord::read(raw)?),
         })
     }
 
@@ -249,6 +294,7 @@ impl ProfileRecord {
             Self::Sftp(record) => record.to_profile(),
             Self::Smb(record) => record.to_profile(),
             Self::Nfs(record) => record.to_profile(),
+            Self::Ram(record) => record.to_profile(),
         }
     }
 
@@ -258,6 +304,7 @@ impl ProfileRecord {
             Self::Sftp(record) => &record.extra,
             Self::Smb(record) => &record.extra,
             Self::Nfs(record) => &record.extra,
+            Self::Ram(record) => &record.extra,
         }
     }
 
@@ -289,6 +336,13 @@ impl ProfileRecord {
                 nfs,
                 previous.map(Self::extra),
             )),
+            Protocol::Ram(ram) => {
+                let previous = previous.map(|previous| match previous {
+                    Self::Ram(record) => record.clone(),
+                    other => RamRecord::keeping(other.extra().clone()),
+                });
+                Self::Ram(RamRecord::from_profile(profile, ram, previous.as_ref())?)
+            }
         })
     }
 }
@@ -572,6 +626,106 @@ impl NfsRecord {
             cache_ttl_secs: nfs.cache_ttl_secs,
             extra: previous_extra.cloned().unwrap_or_default(),
         }
+    }
+}
+
+impl RamRecord {
+    fn read(raw: &Table) -> Result<Self, toml::de::Error> {
+        let mut record: Self = toml::Value::Table(raw.clone()).try_into()?;
+        restore_exact_values(&mut record.extra, raw);
+        Ok(record)
+    }
+
+    /// A record of another protocol becoming this one: only its unknown keys go along.
+    fn keeping(extra: Table) -> Self {
+        Self {
+            id: Uuid::nil(),
+            name: String::new(),
+            protocol: ProtocolRecord::Ram,
+            size_mib: 0,
+            persistence: PersistenceRecord::None,
+            save_every_mins: None,
+            save_delay_ms: None,
+            image_dir: String::new(),
+            network_drive: false,
+            drive_letter: default_drive(),
+            mount_on_start: false,
+            extra,
+        }
+    }
+
+    fn to_profile(&self) -> Result<Profile, String> {
+        let drive = parse_drive(&self.drive_letter).map_err(|problem| problem.to_string())?;
+        let persistence = match self.persistence {
+            PersistenceRecord::None => Persistence::None,
+            PersistenceRecord::Snapshot => Persistence::Snapshot {
+                every_mins: self.save_every_mins.filter(|mins| *mins != 0),
+            },
+            PersistenceRecord::Continuous => Persistence::Continuous {
+                delay_ms: self.save_delay_ms.unwrap_or(DEFAULT_CONTINUOUS_DELAY_MS),
+            },
+        };
+        Ok(Profile {
+            id: self.id,
+            name: self.name.clone(),
+            protocol: Protocol::Ram(RamProfile {
+                size_mib: self.size_mib,
+                persistence,
+                image_dir: (!self.image_dir.is_empty()).then(|| PathBuf::from(&self.image_dir)),
+                network_drive: self.network_drive,
+            }),
+            drive,
+            read_only: false,
+            mount_on_start: self.mount_on_start,
+            auto_reconnect: false,
+        })
+    }
+
+    /// `previous`, the record on file, gives the timer or the delay of a mode not chosen now, and
+    /// the unknown keys.
+    fn from_profile(
+        profile: &Profile,
+        ram: &RamProfile,
+        previous: Option<&Self>,
+    ) -> Result<Self, SaveError> {
+        let mut save_every_mins = previous.and_then(|record| record.save_every_mins);
+        let mut save_delay_ms = previous.and_then(|record| record.save_delay_ms);
+        let persistence = match ram.persistence {
+            Persistence::None => PersistenceRecord::None,
+            Persistence::Snapshot { every_mins } => {
+                save_every_mins = Some(every_mins.unwrap_or(0));
+                PersistenceRecord::Snapshot
+            }
+            Persistence::Continuous { delay_ms } => {
+                save_delay_ms = Some(delay_ms);
+                PersistenceRecord::Continuous
+            }
+        };
+        let image_dir = match &ram.image_dir {
+            Some(dir) => dir
+                .to_str()
+                .map(str::to_owned)
+                .ok_or_else(|| SaveError::PathNotText {
+                    profile: profile.name.clone(),
+                })?,
+            None => String::new(),
+        };
+        Ok(Self {
+            id: profile.id,
+            name: profile.name.clone(),
+            protocol: ProtocolRecord::Ram,
+            size_mib: ram.size_mib,
+            persistence,
+            save_every_mins,
+            save_delay_ms,
+            image_dir,
+            network_drive: ram.network_drive,
+            drive_letter: drive_text(profile.drive),
+            mount_on_start: profile.mount_on_start,
+            extra: previous
+                .map(|record| record.extra.clone())
+                .unwrap_or_default(),
+        })
     }
 }
 

@@ -31,7 +31,7 @@ use tokio::sync::mpsc;
 use uuid::Uuid;
 
 use self::engine::{ReleaseDrive, StartWithWindows, Surroundings, UiAction};
-use crate::backend::{DriveFactory, SystemDriveLetters, default_known_hosts};
+use crate::backend::{DriveFactory, SystemDriveLetters, SystemRamDisks, default_known_hosts};
 use crate::crash;
 use crate::logging::{self, LogGuard, LogLevelControl};
 use crate::ui::{MainUi, TakeOverRefused, TrayIcon};
@@ -453,6 +453,7 @@ fn run_logged(
             secrets: setup.secrets,
             letters: Arc::new(SystemDriveLetters),
             prompter: ui.prompter(),
+            ram: Arc::new(SystemRamDisks),
         })
     };
     // FR-SMB-09: reaches no server, so it may run on the UI thread (spec §5.9).

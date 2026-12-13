@@ -295,7 +295,7 @@ impl ListState {
     /// What is in the file. A profile keeps its state across this, as a Save does not change it.
     pub(super) fn set_config(&mut self, config: Config) {
         self.invalid = config
-            .invalid_profiles()
+            .invalid_profiles(drivemount_win::memory::physical())
             .into_iter()
             .map(|(id, _)| id)
             .collect();
@@ -650,6 +650,7 @@ impl ListState {
                 Protocol::Sftp(_) => "SSH",
                 Protocol::Smb(_) => "SMB",
                 Protocol::Nfs(_) => "NFS",
+                Protocol::Ram(_) => "RAM",
             },
             letter: live_letter.or(wanted),
             letter_is_live: live_letter.is_some(),
@@ -662,7 +663,7 @@ impl ListState {
             can_open: matches!(state, MountState::Mounted) && live_letter.is_some(),
             folder: match &profile.protocol {
                 Protocol::Smb(smb) => smb.sub_path.clone(),
-                Protocol::Sftp(_) | Protocol::Nfs(_) => String::new(),
+                Protocol::Sftp(_) | Protocol::Nfs(_) | Protocol::Ram(_) => String::new(),
             },
             state,
             line,
@@ -753,6 +754,8 @@ fn address_of(profile: &Profile) -> String {
         Protocol::Sftp(sftp) => sftp,
         Protocol::Smb(smb) => return smb.unc_with_sub_path(),
         Protocol::Nfs(nfs) => return nfs.address(),
+        // M5-06 settles what a RAM disk's row says.
+        Protocol::Ram(ram) => return size_text(ram.size_bytes()),
     };
     let host = if sftp.host.contains(':') {
         format!("[{}]", sftp.host)

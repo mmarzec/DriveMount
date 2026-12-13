@@ -149,17 +149,17 @@ One row per requirement in [SPECIFICATION.md](SPECIFICATION.md). Tasks are in [I
 
 | Requirement | Tasks | Test | Verified in |
 |---|---|---|---|
-| FR-RAM-01 | M5-04, M5-06 | – | – |
-| FR-RAM-02 | M5-03, M5-04, M5-06 | The limit in `RamFs` (M5-03): `writes_just_under_exactly_at_and_past_the_limit`, `a_write_that_does_not_fit_writes_nothing`, `creating_counts_the_entry_and_its_name`, `a_rename_needs_room_only_for_a_longer_name`, `statfs_reports_the_limit_and_what_is_used` and the rest of `crates/drivemount-ram/tests/limit.rs`; what it counts against the heap: `crates/drivemount-ram/tests/memory.rs`; the accounting after random calls: `ramfs_behaves_as_memfs_does` (`tests/model.rs`). Explorer's free space and the 81% rule: M5-04 to M5-06 | – |
-| FR-RAM-03 | M5-04, M5-06 | – | – |
+| FR-RAM-01 | M5-04, M5-06 | The profile and its record (M5-04): `the_ram_example_reads_as_it_says`, `saving_the_ram_example_keeps_every_value_in_the_order_of_the_spec`, `a_ram_profile_needs_only_its_size`, `any_profile_comes_back` (`crates/drivemount-core/src/config/tests.rs`); saved and mounted through the manager: `a_ram_disk_is_saved_and_can_be_mounted`, no secret: `a_ram_disk_keeps_no_secret` (`manager/tests.rs`). The form and a real drive: M5-05, M5-06 | – |
+| FR-RAM-02 | M5-03, M5-04, M5-06 | The limit in `RamFs` (M5-03): `writes_just_under_exactly_at_and_past_the_limit`, `a_write_that_does_not_fit_writes_nothing`, `creating_counts_the_entry_and_its_name`, `a_rename_needs_room_only_for_a_longer_name`, `statfs_reports_the_limit_and_what_is_used` and the rest of `crates/drivemount-ram/tests/limit.rs`; what it counts against the heap: `crates/drivemount-ram/tests/memory.rs`; the accounting after random calls: `ramfs_behaves_as_memfs_does` (`tests/model.rs`). The 81% rule (M5-04): `eighty_one_percent_is_refused`, `a_size_is_16_mib_to_80_percent`, `above_half_of_memory_warns` (`crates/drivemount-core/src/profile/validate/ram.rs`), `a_ram_disk_larger_than_this_pc_allows_is_not_saved`, `a_ram_disk_from_a_bigger_pc_is_not_mounted_until_it_is_made_smaller` (`manager/tests.rs`). Explorer's free space: M5-05, M5-06 | – |
+| FR-RAM-03 | M5-04, M5-06 | The modes and the timer's rule (M5-04): `none_and_save_on_unmount_are_allowed`, `the_timer_is_5_to_1440_minutes`, `continuous_waits_for_m6` (`validate/ram.rs`), `every_persistence_and_a_chosen_folder_come_back` (`config/tests.rs`). The form: M5-06 | – |
 | FR-RAM-04 | M5-05, M5-06 | – | – |
 | FR-RAM-05 | M5-03, M5-07, M5-08 | The change counter and snapshots in `RamFs` (M5-03): `the_change_counter_counts_changes_only`, `snapshots_taken_during_writes_are_consistent_and_stay_so` (`crates/drivemount-ram/tests/snapshot.rs`). Saving: M5-07, M5-08 | – |
 | FR-RAM-06 | M5-08 | – | – |
 | FR-RAM-07 | M5-07 | – | – |
-| FR-RAM-08 | M5-04, M5-06 | – | – |
+| FR-RAM-08 | M5-04, M5-06 | The folder's rules (M5-04): `a_folder_on_a_drivemount_drive_is_refused_without_looking_at_it`, `the_letters_are_every_profiles_and_every_held_one`, `a_relative_or_device_path_is_refused`, `a_missing_folder_or_a_file_is_refused`, `a_folder_that_cannot_be_written_is_refused` (`validate/ram.rs`; the last checks only on Unix, as Windows' read-only attribute does not stop a file being made), through Save: `a_ram_disks_image_folder_is_checked_on_save` (`manager/tests.rs`). The default folder's creation: M5-07; the form's *Browse*: M5-06 | – |
 | FR-RAM-09 | M5-05 | – | – |
 | FR-RAM-10 | M5-03, M5-05 | Ordinary heap, nothing locked, all of it given back when the `RamFs` goes: `removing_everything_gives_the_memory_back` (`crates/drivemount-ram/tests/memory.rs`). The working set after an unmount: M5-05 | – |
-| FR-RAM-11 | M5-04 | – | – |
+| FR-RAM-11 | M5-04, M5-07 | Locked while mounted and applied at the next mount: `a_mounted_ram_disks_size_and_mode_wait_for_the_next_mount`; not below the image: `a_ram_disk_shrinks_only_to_what_its_image_holds`, `a_new_ram_disk_has_no_image_to_fit` (`manager/tests.rs`, with the image's size given by the test), `a_size_below_what_the_image_holds_is_refused` (`validate/ram.rs`). Reading what a real image holds, and moving it with its folder: M5-07 | – |
 | FR-RAM-12 | M5-05 | – | – |
 
 ## Performance

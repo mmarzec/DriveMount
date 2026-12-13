@@ -107,7 +107,9 @@ pub fn dispatcher_threads(setting: u32, cores: Option<u32>) -> u32 {
 }
 
 #[cfg(windows)]
-pub use self::windows::{DriveFactory, SystemDriveLetters, default_known_hosts, smb_target};
+pub use self::windows::{
+    DriveFactory, SystemDriveLetters, SystemRamDisks, default_known_hosts, smb_target,
+};
 
 #[cfg(windows)]
 mod windows {
@@ -119,7 +121,7 @@ mod windows {
     use std::time::Duration;
 
     use drivemount_core::config::Settings;
-    use drivemount_core::manager::{BackendFactory, DriveLetters};
+    use drivemount_core::manager::{BackendFactory, DriveLetters, RamDisks};
     use drivemount_core::profile::{Profile, Protocol, SmbAuth as SavedSmbAuth, SmbProfile};
     use drivemount_nfs::{NfsConnector, NfsOptions};
     use drivemount_sftp::connector::SftpConnector;
@@ -182,6 +184,9 @@ mod windows {
         Some(PathBuf::from(home).join(".ssh").join("known_hosts"))
     }
 
+    /// What a RAM disk's mount says until M5-05 gives it a drive.
+    const RAM_NOT_YET: &str = "this DriveMount cannot mount RAM disks yet";
+
     /// FR-MNT-03's definition of a free letter.
     #[derive(Debug, Clone, Copy, Default)]
     pub struct SystemDriveLetters;
@@ -189,6 +194,21 @@ mod windows {
     impl DriveLetters for SystemDriveLetters {
         fn is_free(&self, letter: DriveLetter) -> io::Result<bool> {
             is_letter_free(letter)
+        }
+    }
+
+    /// What Windows says about RAM disks.
+    #[derive(Debug, Clone, Copy, Default)]
+    pub struct SystemRamDisks;
+
+    impl RamDisks for SystemRamDisks {
+        fn physical_memory(&self) -> Option<u64> {
+            drivemount_win::memory::physical()
+        }
+
+        /// Nothing writes images before M5-07, which reads this from the image's header and tree.
+        fn image_used(&self, _: &Profile) -> Option<u64> {
+            None
         }
     }
 
@@ -246,6 +266,7 @@ mod windows {
                     let config = volume_config(profile, settings, "DM-NFS", nfs.cache_ttl_secs);
                     return Ok(Box::new(WinFspBackend::new(connector, config)));
                 }
+                Protocol::Ram(_) => return Err(MountError::Other(RAM_NOT_YET.to_owned())),
             };
             let timeout = Duration::from_secs(settings.op_timeout_secs);
             let connection = sftp_profile(sftp, &self.known_hosts, timeout, |slot| {
@@ -290,6 +311,8 @@ mod windows {
                     let _fs = connector.connect(prompter).await?;
                     return connector.probe().await;
                 }
+                // A RAM disk has nothing to test (FR-RAM-01).
+                Protocol::Ram(_) => return Err(ConnectError::Other(RAM_NOT_YET.to_owned())),
             };
             let timeout = Duration::from_secs(settings.op_timeout_secs);
             let connection = sftp_profile(sftp, &self.known_hosts, timeout, |slot| {

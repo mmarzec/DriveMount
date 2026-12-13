@@ -40,7 +40,7 @@ mod real {
     use std::time::Duration;
 
     use anyhow::{Context, Result, anyhow, bail, ensure};
-    use drivemount_app::backend::{DriveFactory, SystemDriveLetters};
+    use drivemount_app::backend::{DriveFactory, SystemDriveLetters, SystemRamDisks};
     use drivemount_app::logging;
     use drivemount_core::config::ConfigStore;
     use drivemount_core::manager::{ManagerParts, MountManager, MountState};
@@ -279,6 +279,7 @@ mod real {
                 factory: Arc::new(DriveFactory::new(Arc::clone(&secrets), known_hosts)),
                 secrets,
                 letters: Arc::new(SystemDriveLetters),
+                ram: Arc::new(SystemRamDisks),
                 prompter,
             })
         };
