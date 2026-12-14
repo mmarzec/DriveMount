@@ -2,8 +2,8 @@
 
 //! What the profile dialog's boxes mean (spec §7.2, §7.3): from a profile to the boxes and back, and
 //! what is wrong with what is typed. The rules themselves are `drivemount_core::profile`'s. Nothing here
-//! touches the window, or a file: a key file is looked at on another thread, and its answer is passed
-//! in as [`KeyChecks`] (NFR-PERF-10).
+//! touches the window, or a file: a key file and a RAM disk's image folder are looked at on another
+//! thread, and their answers are passed in as [`Looked`] (NFR-PERF-10).
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -11,10 +11,10 @@ use std::path::{Path, PathBuf};
 use drivemount_core::profile::{
     DEFAULT_CACHE_TTL_SECS, DEFAULT_KEEPALIVE_SECS, DEFAULT_NFS_ID, DEFAULT_PORT,
     DEFAULT_REMOTE_PATH, DriveChoice, DriveWarning, Field, FieldError, JumpAuth, JumpHost,
-    NfsProfile, Problem, Profile, Protocol, SftpAuth, SftpProfile, SmbAuth, SmbProfile,
-    Surroundings, parse_cache_secs, parse_id, parse_jump_host, parse_keepalive_secs,
-    parse_nfs_port, parse_pasted_export, parse_pasted_host, parse_pasted_unc, parse_port,
-    split_smb_user, validate_profile,
+    NfsProfile, Persistence, Problem, Profile, Protocol, RamProfile, SftpAuth, SftpProfile,
+    SizeWarning, SmbAuth, SmbProfile, Surroundings, parse_cache_secs, parse_id, parse_jump_host,
+    parse_keepalive_secs, parse_nfs_port, parse_pasted_export, parse_pasted_host, parse_pasted_unc,
+    parse_port, split_smb_user, validate_profile,
 };
 use drivemount_vfs::{DriveLetter, Secret, SecretSlot};
 use drivemount_win::credentials::MAX_SECRET_UNITS;
@@ -25,6 +25,20 @@ use super::generated::{AuthChoice, DialogForm, ProtocolChoice, SmbAuthChoice};
 const JUMP_BY_AGENT: i32 = 0;
 const JUMP_BY_KEY_FILE: i32 = 1;
 const JUMP_BY_PASSWORD: i32 = 2;
+
+/// The RAM disk's Persistence dropdown, in its order (FR-RAM-03). *Continuous*, from a file of a
+/// newer DriveMount, is none of them: the dropdown shows nothing and the rule marks it.
+pub(super) const KEEP_NOTHING: i32 = 0;
+pub(super) const SAVE_ON_UNMOUNT: i32 = 1;
+pub(super) const SAVE_ON_A_TIMER: i32 = 2;
+const CONTINUOUS: i32 = -1;
+/// The Size box's unit, in the dropdown's order.
+pub(super) const UNIT_MB: i32 = 0;
+pub(super) const UNIT_GB: i32 = 1;
+/// A new RAM disk: 1 GB, and a timer of 30 minutes once it is chosen (spec §7.2).
+const NEW_RAM_SIZE: &str = "1";
+const NEW_SAVE_EVERY_MINS: u32 = 30;
+const MIB_PER_GIB: u64 = 1024;
 
 /// Stands in for a key file while checking the rest: the key files have their own answers.
 const ANY_PRIVATE_KEY: &[u8] = b"-----BEGIN OPENSSH PRIVATE KEY-----\n";
@@ -42,6 +56,9 @@ pub(super) struct Base {
     pub(super) drives: Vec<DriveChoice>,
     /// The drive mapped outside DriveMount that this new profile takes the place of (FR-SMB-10).
     pub(super) taking_over: Option<TakeOver>,
+    /// This PC's physical memory in bytes, which a RAM disk's size is measured by (FR-RAM-02), read
+    /// once as the dialog opens.
+    pub(super) physical_memory: Option<u64>,
 }
 
 impl Base {
@@ -57,6 +74,7 @@ impl Base {
             original,
             locked,
             taking_over: None,
+            physical_memory: drivemount_win::memory::physical(),
         }
     }
 
@@ -145,11 +163,21 @@ fn drive_choices(current: DriveChoice) -> Vec<DriveChoice> {
     choices
 }
 
-/// The answers about key files so far. No answer means it is still being looked at.
+/// What the rules need that the boxes do not say: what was found of key files and image folders off
+/// the UI thread, and the letters DriveMount's drives hold now.
 #[derive(Debug, Default)]
-pub(super) struct KeyChecks(HashMap<PathBuf, Result<(), Problem>>);
+pub(super) struct Looked {
+    pub(super) keys: PathChecks,
+    pub(super) folders: PathChecks,
+    /// An image folder may not be on one of these (FR-RAM-08).
+    pub(super) held: Vec<DriveLetter>,
+}
 
-impl KeyChecks {
+/// The answers about files or folders so far. No answer means it is still being looked at.
+#[derive(Debug, Default)]
+pub(super) struct PathChecks(HashMap<PathBuf, Result<(), Problem>>);
+
+impl PathChecks {
     pub(super) fn answer(&mut self, path: PathBuf, result: Result<(), Problem>) {
         self.0.insert(path, result);
     }
@@ -173,6 +201,10 @@ pub(super) fn new_form() -> DialogForm {
         uid: DEFAULT_NFS_ID.to_string().into(),
         gid: DEFAULT_NFS_ID.to_string().into(),
         reserved_port: true,
+        ram_size: NEW_RAM_SIZE.into(),
+        ram_size_unit: UNIT_GB,
+        persistence: KEEP_NOTHING,
+        save_every: NEW_SAVE_EVERY_MINS.to_string().into(),
         ..DialogForm::default()
     }
 }
@@ -196,8 +228,7 @@ pub(super) fn form_of(profile: &Profile, drives: &[DriveChoice]) -> DialogForm {
         Protocol::Sftp(sftp) => sftp,
         Protocol::Smb(smb) => return smb_form(smb, common),
         Protocol::Nfs(nfs) => return nfs_form(nfs, common),
-        // M5-06 gives a RAM disk boxes of its own; until then `build` keeps what it has.
-        Protocol::Ram(_) => return common,
+        Protocol::Ram(ram) => return ram_form(ram, common),
     };
     let mut form = DialogForm {
         protocol: ProtocolChoice::Ssh,
@@ -272,6 +303,39 @@ fn nfs_form(nfs: &NfsProfile, common: DialogForm) -> DialogForm {
     }
 }
 
+/// A size in GB when it is a whole number of them, otherwise in MB, so that it comes back as it was.
+/// An empty folder box is the default folder.
+fn ram_form(ram: &RamProfile, common: DialogForm) -> DialogForm {
+    let (size, unit) = if ram.size_mib >= MIB_PER_GIB && ram.size_mib.is_multiple_of(MIB_PER_GIB) {
+        (ram.size_mib / MIB_PER_GIB, UNIT_GB)
+    } else {
+        (ram.size_mib, UNIT_MB)
+    };
+    let (persistence, every) = match ram.persistence {
+        Persistence::None => (KEEP_NOTHING, None),
+        Persistence::Snapshot { every_mins: None } => (SAVE_ON_UNMOUNT, None),
+        Persistence::Snapshot {
+            every_mins: Some(mins),
+        } => (SAVE_ON_A_TIMER, Some(mins)),
+        Persistence::Continuous { .. } => (CONTINUOUS, None),
+    };
+    DialogForm {
+        protocol: ProtocolChoice::Ram,
+        ram_size: size.to_string().into(),
+        ram_size_unit: unit,
+        persistence,
+        save_every: every.map_or(common.save_every.clone(), |mins| mins.to_string().into()),
+        image_folder: ram
+            .image_dir
+            .as_ref()
+            .map(|dir| dir.display().to_string())
+            .unwrap_or_default()
+            .into(),
+        network_drive: ram.network_drive,
+        ..common
+    }
+}
+
 /// `[user@]host[:port]`, as the Jump host box takes it, with no port if it is the usual one.
 pub(super) fn jump_text(jump: &JumpHost) -> String {
     let user = jump
@@ -297,8 +361,12 @@ pub(super) struct Checked {
     pub(super) errors: Vec<FieldError>,
     /// On the Drive box.
     pub(super) drive_warning: Option<DriveWarning>,
+    /// On a RAM disk's Size box.
+    pub(super) size_warning: Option<SizeWarning>,
     /// Key files with no answer yet, which hold up Save and Test but mark nothing.
     pub(super) pending: Vec<PathBuf>,
+    /// A RAM disk's image folder with no answer yet, which holds up Save but marks nothing.
+    pub(super) pending_folder: Option<PathBuf>,
     /// More than Credential Manager holds, for a password that is to be remembered.
     pub(super) password_too_long: bool,
     /// The same for the jump host's.
@@ -310,13 +378,17 @@ impl Checked {
     pub(super) const fn can_save(&self) -> bool {
         self.errors.is_empty()
             && self.pending.is_empty()
+            && self.pending_folder.is_none()
             && !self.password_too_long
             && !self.jump_password_too_long
     }
 
-    /// Whether Test connection can run. It does not need a name.
+    /// Whether Test connection can run. It does not need a name. A RAM disk has nothing to test
+    /// (FR-PROF-06).
     pub(super) fn can_test(&self) -> bool {
-        self.pending.is_empty() && self.errors.iter().all(|error| error.field == Field::Name)
+        !matches!(self.profile.protocol, Protocol::Ram(_))
+            && self.pending.is_empty()
+            && self.errors.iter().all(|error| error.field == Field::Name)
     }
 
     /// Whether a box in the Advanced section has something wrong, which must not stay hidden.
@@ -341,15 +413,16 @@ pub(super) fn check(
     form: &DialogForm,
     base: &Base,
     others: &[Profile],
-    keys: &KeyChecks,
+    looked: &Looked,
 ) -> Checked {
     let mut errors = Vec::new();
     let profile = build(form, base, &mut errors);
-    // Key files are checked apart, off the UI thread, and so will image folders be (M5-06). Save
-    // checks both again.
+    // Key files and image folders are looked at apart, off the UI thread, and taken to be fine here;
+    // their answers come in below. Save checks both again.
     let any_key = |_: &Path| Ok(Secret::new(ANY_PRIVATE_KEY.to_vec()));
     let surroundings = Surroundings {
-        physical_memory: drivemount_win::memory::physical(),
+        physical_memory: base.physical_memory,
+        held_letters: &looked.held,
         ..Surroundings::keys_only(&any_key)
     };
     let validation = validate_profile(&profile, others, &surroundings);
@@ -360,13 +433,30 @@ pub(super) fn check(
         if errors.iter().any(|error| error.field == field) {
             continue;
         }
-        match keys.0.get(path) {
+        match looked.keys.0.get(path) {
             Some(Ok(())) => {}
             Some(Err(problem)) => errors.push(FieldError {
                 field,
                 problem: *problem,
             }),
             None => pending.push(path.to_path_buf()),
+        }
+    }
+    // Only a folder that passed the other rules, so never one on a DriveMount drive (FR-RAM-08).
+    let mut pending_folder = None;
+    if let Protocol::Ram(RamProfile {
+        image_dir: Some(dir),
+        ..
+    }) = &profile.protocol
+        && !errors.iter().any(|error| error.field == Field::ImageFolder)
+    {
+        match looked.folders.0.get(dir) {
+            Some(Ok(())) => {}
+            Some(Err(problem)) => errors.push(FieldError {
+                field: Field::ImageFolder,
+                problem: *problem,
+            }),
+            None => pending_folder = Some(dir.clone()),
         }
     }
 
@@ -390,7 +480,9 @@ pub(super) fn check(
         profile,
         errors,
         drive_warning: validation.drive_warning,
+        size_warning: validation.size_warning,
         pending,
+        pending_folder,
         password_too_long,
         jump_password_too_long,
     }
@@ -434,15 +526,16 @@ fn build(form: &DialogForm, base: &Base, errors: &mut Vec<FieldError>) -> Profil
         .ok()
         .and_then(|place| base.drives.get(place).copied())
         .unwrap_or(DriveChoice::Auto);
-    // Until M5-06 gives a RAM disk boxes of its own, the dialog changes only what every profile has.
-    if let Some(original) = &base.original
-        && matches!(original.protocol, Protocol::Ram(_))
-    {
+    if form.protocol == ProtocolChoice::Ram {
+        // FR-RAM-01: a RAM disk is never read-only and has no connection to reconnect.
         return Profile {
+            id: base.id,
             name,
+            protocol: Protocol::Ram(ram_of(form, base)),
             drive,
+            read_only: false,
             mount_on_start: form.mount_on_start,
-            ..original.clone()
+            auto_reconnect: false,
         };
     }
     if form.protocol == ProtocolChoice::Smb {
@@ -594,6 +687,70 @@ fn nfs_of(form: &DialogForm, errors: &mut Vec<FieldError>) -> NfsProfile {
     }
 }
 
+/// The RAM disk boxes. A size or timer that is not a whole number goes to the rules as 0, which is
+/// out of range, so that the box says what it must be (spec §7.3).
+fn ram_of(form: &DialogForm, base: &Base) -> RamProfile {
+    let number = form.ram_size.trim().parse::<u64>().unwrap_or(0);
+    let size_mib = if form.ram_size_unit == UNIT_GB {
+        number.checked_mul(MIB_PER_GIB).unwrap_or(0)
+    } else {
+        number
+    };
+    let persistence = match form.persistence {
+        KEEP_NOTHING => Persistence::None,
+        SAVE_ON_UNMOUNT => Persistence::Snapshot { every_mins: None },
+        SAVE_ON_A_TIMER => Persistence::Snapshot {
+            every_mins: Some(form.save_every.trim().parse().unwrap_or(0)),
+        },
+        // Nothing chosen: what the file has, which is *Continuous*, and the rule marks it.
+        _ => match &base.original {
+            Some(Profile {
+                protocol: Protocol::Ram(ram),
+                ..
+            }) => ram.persistence,
+            _ => Persistence::None,
+        },
+    };
+    let folder = form.image_folder.trim();
+    RamProfile {
+        size_mib,
+        persistence,
+        image_dir: (!folder.is_empty()).then(|| PathBuf::from(folder)),
+        network_drive: form.network_drive,
+    }
+}
+
+/// A size typed with its unit, as "4 GB" or "512mb": the number for the box and the unit for the
+/// dropdown beside it. `None` if it is not that.
+pub(super) fn split_size_unit(text: &str) -> Option<(String, i32)> {
+    let text = text.trim();
+    let digits = text.find(|c: char| !c.is_ascii_digit())?;
+    let (number, unit) = text.split_at(digits);
+    let unit = match unit.trim().to_ascii_uppercase().as_str() {
+        "M" | "MB" | "MIB" => UNIT_MB,
+        "G" | "GB" | "GIB" => UNIT_GB,
+        _ => return None,
+    };
+    (!number.is_empty()).then(|| (number.to_owned(), unit))
+}
+
+/// Whether Save must first ask the user to acknowledge what the disk can lose (FR-RAM-04): a new RAM
+/// disk that keeps nothing or saves only on unmount, or one changed to either.
+pub(super) fn needs_loss_acknowledged(profile: &Profile, original: Option<&Profile>) -> bool {
+    let Protocol::Ram(ram) = &profile.protocol else {
+        return false;
+    };
+    let warned = matches!(
+        ram.persistence,
+        Persistence::None | Persistence::Snapshot { every_mins: None }
+    );
+    let before = original.and_then(|original| match &original.protocol {
+        Protocol::Ram(ram) => Some(ram.persistence),
+        _ => None,
+    });
+    warned && before != Some(ram.persistence)
+}
+
 /// The password boxes that are in use and hold something. Empty boxes keep what is stored, and locked
 /// fields have nothing to say (FR-PROF-08).
 pub(super) fn typed_secrets(
@@ -719,8 +876,6 @@ pub(super) fn fill_from_smb_user(form: &mut DialogForm, text: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use drivemount_core::profile::{Persistence, RamProfile};
-
     use super::*;
 
     const AGENT: SftpAuth = SftpAuth::Agent;
@@ -739,10 +894,10 @@ mod tests {
         sftp
     }
 
-    fn all_fine(profile: &Profile) -> KeyChecks {
-        let mut keys = KeyChecks::default();
+    fn all_fine(profile: &Profile) -> Looked {
+        let mut keys = Looked::default();
         for (_, path) in key_files(profile) {
-            keys.answer(path.to_path_buf(), Ok(()));
+            keys.keys.answer(path.to_path_buf(), Ok(()));
         }
         keys
     }
@@ -828,8 +983,8 @@ mod tests {
     fn a_new_profile_keeps_one_id_through_every_check() {
         let base = Base::new(None, false);
         let form = valid_new_form();
-        let first = check(&form, &base, &[], &KeyChecks::default());
-        let second = check(&form, &base, &[], &KeyChecks::default());
+        let first = check(&form, &base, &[], &Looked::default());
+        let second = check(&form, &base, &[], &Looked::default());
         assert_eq!(first.profile.id, base.id);
         assert_eq!(second.profile.id, base.id);
     }
@@ -840,7 +995,7 @@ mod tests {
             &valid_new_form(),
             &Base::new(None, false),
             &[],
-            &KeyChecks::default(),
+            &Looked::default(),
         );
         assert_eq!(checked.errors, []);
         let expected = Profile {
@@ -859,7 +1014,7 @@ mod tests {
             remote_path: " /srv ".into(),
             ..valid_new_form()
         };
-        let checked = check(&form, &Base::new(None, false), &[], &KeyChecks::default());
+        let checked = check(&form, &Base::new(None, false), &[], &Looked::default());
         assert_eq!(checked.errors, []);
         assert_eq!(checked.profile.name, "New");
         assert_eq!(sftp(&checked.profile).host, "h");
@@ -944,7 +1099,7 @@ mod tests {
             ),
         ];
         for (form, field, problem) in cases {
-            let checked = check(&form, &Base::new(None, false), &[], &KeyChecks::default());
+            let checked = check(&form, &Base::new(None, false), &[], &Looked::default());
             assert_eq!(problem_of(&checked, field), Some(problem), "{field:?}");
             assert_eq!(checked.errors.len(), 1, "{field:?}: {:?}", checked.errors);
             assert!(!checked.can_save(), "{field:?}");
@@ -962,13 +1117,13 @@ mod tests {
             &form,
             &Base::new(None, false),
             std::slice::from_ref(&other),
-            &KeyChecks::default(),
+            &Looked::default(),
         );
         assert_eq!(problem_of(&checked, Field::Name), Some(Problem::NameTaken));
 
         let base = Base::new(Some(other.clone()), false);
         let same = form_of(&other, &base.drives);
-        let checked = check(&same, &base, &[other], &KeyChecks::default());
+        let checked = check(&same, &base, &[other], &Looked::default());
         assert_eq!(checked.errors, []);
     }
 
@@ -982,7 +1137,7 @@ mod tests {
             drive_index: i32::try_from(place).unwrap(),
             ..valid_new_form()
         };
-        let checked = check(&form, &base, &[other], &KeyChecks::default());
+        let checked = check(&form, &base, &[other], &Looked::default());
         assert_eq!(
             checked.drive_warning,
             Some(DriveWarning::AlsoUsedBy("NAS backup".to_owned()))
@@ -1001,7 +1156,7 @@ mod tests {
         let base = Base::new(Some(bad.clone()), false);
         assert_eq!(base.drives.len(), 25);
         let form = form_of(&bad, &base.drives);
-        let checked = check(&form, &base, &[], &KeyChecks::default());
+        let checked = check(&form, &base, &[], &Looked::default());
         assert_eq!(checked.profile.drive, bad.drive);
         assert_eq!(
             problem_of(&checked, Field::Drive),
@@ -1018,7 +1173,7 @@ mod tests {
             ..valid_new_form()
         };
         let base = Base::new(None, false);
-        let mut keys = KeyChecks::default();
+        let mut keys = Looked::default();
 
         let checked = check(&form, &base, &[], &keys);
         assert_eq!(checked.pending, std::slice::from_ref(&path));
@@ -1026,7 +1181,7 @@ mod tests {
         assert!(!checked.can_save());
         assert!(!checked.can_test());
 
-        keys.answer(path.clone(), Err(Problem::KeyFileMissing));
+        keys.keys.answer(path.clone(), Err(Problem::KeyFileMissing));
         let checked = check(&form, &base, &[], &keys);
         assert_eq!(
             problem_of(&checked, Field::KeyFile),
@@ -1034,7 +1189,7 @@ mod tests {
         );
         assert!(checked.pending.is_empty());
 
-        keys.answer(path, Ok(()));
+        keys.keys.answer(path, Ok(()));
         assert!(check(&form, &base, &[], &keys).can_save());
     }
 
@@ -1046,7 +1201,7 @@ mod tests {
             key_file: r"C:\keys\id.PPK".into(),
             ..valid_new_form()
         };
-        let checked = check(&form, &Base::new(None, false), &[], &KeyChecks::default());
+        let checked = check(&form, &Base::new(None, false), &[], &Looked::default());
         assert_eq!(
             problem_of(&checked, Field::KeyFile),
             Some(Problem::KeyFilePpk)
@@ -1063,8 +1218,9 @@ mod tests {
             jump_key_file: r"C:\keys\jump".into(),
             ..valid_new_form()
         };
-        let mut keys = KeyChecks::default();
-        keys.answer(PathBuf::from(r"C:\keys\jump"), Err(Problem::KeyFileFormat));
+        let mut keys = Looked::default();
+        keys.keys
+            .answer(PathBuf::from(r"C:\keys\jump"), Err(Problem::KeyFileFormat));
         let checked = check(&form, &Base::new(None, false), &[], &keys);
         assert_eq!(
             problem_of(&checked, Field::JumpKeyFile),
@@ -1081,7 +1237,7 @@ mod tests {
             jump_password: "typed".into(),
             ..valid_new_form()
         };
-        let checked = check(&form, &Base::new(None, false), &[], &KeyChecks::default());
+        let checked = check(&form, &Base::new(None, false), &[], &Looked::default());
         assert_eq!(checked.errors, []);
         assert_eq!(sftp(&checked.profile).jump, None);
         assert!(typed_secrets(&form, &checked.profile, false).is_empty());
@@ -1093,7 +1249,7 @@ mod tests {
             name: "".into(),
             ..valid_new_form()
         };
-        let checked = check(&form, &Base::new(None, false), &[], &KeyChecks::default());
+        let checked = check(&form, &Base::new(None, false), &[], &Looked::default());
         assert!(checked.can_test());
         assert!(!checked.can_save());
 
@@ -1101,7 +1257,7 @@ mod tests {
             host: "".into(),
             ..valid_new_form()
         };
-        let checked = check(&form, &Base::new(None, false), &[], &KeyChecks::default());
+        let checked = check(&form, &Base::new(None, false), &[], &Looked::default());
         assert!(!checked.can_test());
     }
 
@@ -1122,7 +1278,7 @@ mod tests {
             auth: AuthChoice::Agent,
             ..form_of(&original, &base.drives)
         };
-        let checked = check(&form, &base, &[], &KeyChecks::default());
+        let checked = check(&form, &base, &[], &Looked::default());
         assert_eq!(checked.errors, []);
         assert_eq!(
             checked.profile,
@@ -1147,7 +1303,7 @@ mod tests {
             jump_password: "jp".into(),
             ..valid_new_form()
         };
-        let profile = check(&form, &base, &[], &KeyChecks::default()).profile;
+        let profile = check(&form, &base, &[], &Looked::default()).profile;
         let typed = typed_secrets(&form, &profile, false);
         assert_eq!(typed.len(), 2);
         assert_eq!(typed[0].0, SecretSlot::Password);
@@ -1167,7 +1323,7 @@ mod tests {
             jump_host: "".into(),
             ..form
         };
-        let profile = check(&other_method, &base, &[], &KeyChecks::default()).profile;
+        let profile = check(&other_method, &base, &[], &Looked::default()).profile;
         assert!(typed_secrets(&other_method, &profile, false).is_empty());
     }
 
@@ -1183,7 +1339,7 @@ mod tests {
                 remember_password: remember,
                 ..valid_new_form()
             };
-            check(&form, &Base::new(None, false), &[], &KeyChecks::default())
+            check(&form, &Base::new(None, false), &[], &Looked::default())
         };
         assert!(check_it(&fits, true).can_save());
         assert!(check_it(&long, false).can_save());
@@ -1307,7 +1463,7 @@ mod tests {
             &valid_smb_form(),
             &Base::new(None, false),
             &[],
-            &KeyChecks::default(),
+            &Looked::default(),
         );
         assert_eq!(checked.errors, []);
         let Protocol::Smb(smb) = &checked.profile.protocol else {
@@ -1364,7 +1520,7 @@ mod tests {
             ),
         ];
         for (form, field, problem) in cases {
-            let checked = check(&form, &Base::new(None, false), &[], &KeyChecks::default());
+            let checked = check(&form, &Base::new(None, false), &[], &Looked::default());
             assert_eq!(problem_of(&checked, field), Some(problem), "{field:?}");
             assert_eq!(checked.errors.len(), 1, "{field:?}: {:?}", checked.errors);
         }
@@ -1379,7 +1535,7 @@ mod tests {
             smb_auth: SmbAuthChoice::WindowsUser,
             ..valid_smb_form()
         };
-        let checked = check(&form, &Base::new(None, false), &[], &KeyChecks::default());
+        let checked = check(&form, &Base::new(None, false), &[], &Looked::default());
         assert_eq!(checked.errors, []);
         let Protocol::Smb(smb) = &checked.profile.protocol else {
             panic!("not SMB");
@@ -1394,7 +1550,7 @@ mod tests {
             password: "pw".into(),
             ..valid_smb_form()
         };
-        let profile = check(&form, &base, &[], &KeyChecks::default()).profile;
+        let profile = check(&form, &base, &[], &Looked::default()).profile;
         let typed = typed_secrets(&form, &profile, false);
         assert_eq!(typed.len(), 1);
         assert_eq!(typed[0].0, SecretSlot::Password);
@@ -1403,7 +1559,7 @@ mod tests {
             smb_auth: SmbAuthChoice::Ask,
             ..form
         };
-        let profile = check(&ask, &base, &[], &KeyChecks::default()).profile;
+        let profile = check(&ask, &base, &[], &Looked::default()).profile;
         assert!(typed_secrets(&ask, &profile, false).is_empty());
     }
 
@@ -1413,7 +1569,7 @@ mod tests {
             sub_path: "films/2024".into(),
             ..valid_smb_form()
         };
-        let checked = check(&form, &Base::new(None, false), &[], &KeyChecks::default());
+        let checked = check(&form, &Base::new(None, false), &[], &Looked::default());
         let Protocol::Smb(smb) = &checked.profile.protocol else {
             panic!("not SMB");
         };
@@ -1484,37 +1640,335 @@ mod tests {
         }
     }
 
-    /// Until M5-06 gives RAM disks boxes of their own, the dialog changes only the common fields of
-    /// one, whatever the protocol boxes say, and keeps the rest.
-    #[test]
-    fn a_ram_disk_keeps_its_own_fields_through_the_dialog() {
-        let mut ram = RamProfile::new(4096);
-        ram.persistence = Persistence::Snapshot {
-            every_mins: Some(30),
-        };
-        ram.network_drive = true;
-        let profile = Profile::new("Scratch", Protocol::Ram(ram));
-        let checked = round_trip(&profile);
-        assert_eq!(checked.errors, []);
-        assert_eq!(checked.profile, profile);
+    const GIB: u64 = 1 << 30;
 
-        let base = Base::new(Some(profile.clone()), false);
+    /// A base whose PC has 16 GiB, whatever this one has.
+    fn ram_base(original: Option<Profile>) -> Base {
+        Base {
+            physical_memory: Some(16 * GIB),
+            ..Base::new(original, false)
+        }
+    }
+
+    fn valid_ram_form() -> DialogForm {
+        DialogForm {
+            protocol: ProtocolChoice::Ram,
+            name: "Scratch".into(),
+            ..new_form()
+        }
+    }
+
+    fn ram_of_profile(profile: &Profile) -> &RamProfile {
+        let Protocol::Ram(ram) = &profile.protocol else {
+            panic!("not a RAM disk");
+        };
+        ram
+    }
+
+    /// FR-RAM-01: every field through the boxes and back, a whole number of GB in GB and anything
+    /// else in MB.
+    #[test]
+    fn every_kind_of_ram_disk_comes_back_from_the_boxes_as_it_was() {
+        let folder = PathBuf::from(r"D:\images");
+        let with = |size_mib, persistence, image_dir: Option<&PathBuf>, network_drive| {
+            Profile::new(
+                "Scratch",
+                Protocol::Ram(RamProfile {
+                    size_mib,
+                    persistence,
+                    image_dir: image_dir.cloned(),
+                    network_drive,
+                }),
+            )
+        };
+        let timer = Persistence::Snapshot {
+            every_mins: Some(90),
+        };
+        let on_unmount = Persistence::Snapshot { every_mins: None };
+        let mut lettered = with(4096, timer, Some(&folder), true);
+        lettered.drive = DriveChoice::Letter(DriveLetter::new('R').unwrap());
+        lettered.mount_on_start = true;
+        let mut looked = Looked::default();
+        looked.folders.answer(folder.clone(), Ok(()));
+        for (profile, size, unit) in [
+            (lettered, "4", UNIT_GB),
+            (with(1536, on_unmount, None, false), "1536", UNIT_MB),
+            (with(16, Persistence::None, None, false), "16", UNIT_MB),
+            (with(1024, Persistence::None, None, false), "1", UNIT_GB),
+        ] {
+            let base = ram_base(Some(profile.clone()));
+            let form = form_of(&profile, &base.drives);
+            assert_eq!((form.ram_size.as_str(), form.ram_size_unit), (size, unit));
+            let checked = check(&form, &base, &[], &looked);
+            assert_eq!(checked.errors, [], "{size}");
+            assert_eq!(checked.profile, profile);
+            assert!(checked.can_save() && !checked.can_test());
+        }
+    }
+
+    /// FR-RAM-01: 1 GB, keeping nothing, its image in the default folder, as a local disk; never
+    /// read-only, and with nothing to reconnect or test.
+    #[test]
+    fn a_new_ram_form_makes_a_1_gb_disk_that_keeps_nothing() {
+        let form = DialogForm {
+            read_only: true,
+            auto_reconnect: true,
+            password: "typed".into(),
+            ..valid_ram_form()
+        };
+        let checked = check(&form, &ram_base(None), &[], &Looked::default());
+        assert_eq!(checked.errors, []);
+        let expected = Profile {
+            id: checked.profile.id,
+            ..Profile::new("Scratch", Protocol::Ram(RamProfile::new(1024)))
+        };
+        assert_eq!(checked.profile, expected);
+        assert!(!checked.profile.read_only && !checked.profile.auto_reconnect);
+        assert!(checked.can_save());
+        assert!(!checked.can_test(), "a RAM disk has no connection to test");
+        assert!(typed_secrets(&form, &checked.profile, false).is_empty());
+    }
+
+    /// FR-RAM-02 in the form: what is not a whole number is out of range too, and the message names
+    /// this PC's limit (80% of 16 GiB, 12.7 GB).
+    #[test]
+    fn a_size_that_is_not_allowed_says_the_range() {
+        let range = Problem::SizeOutOfRange {
+            max_mib: Some(13_107),
+        };
+        for (size, unit) in [
+            ("", UNIT_GB),
+            ("x", UNIT_GB),
+            ("1.5", UNIT_GB),
+            ("-1", UNIT_MB),
+            ("15", UNIT_MB),
+            ("0", UNIT_GB),
+            ("13", UNIT_GB),
+            ("13108", UNIT_MB),
+            ("18446744073709551615", UNIT_GB),
+        ] {
+            let form = DialogForm {
+                ram_size: size.into(),
+                ram_size_unit: unit,
+                ..valid_ram_form()
+            };
+            let checked = check(&form, &ram_base(None), &[], &Looked::default());
+            assert_eq!(problem_of(&checked, Field::Size), Some(range), "{size}");
+            assert_eq!(checked.size_warning, None, "{size}");
+            assert!(!checked.can_save());
+        }
+        assert_eq!(range.to_string(), "Size must be 16 MB to 12.7 GB");
+        for (size, unit) in [("16", UNIT_MB), (" 12 ", UNIT_GB), ("13107", UNIT_MB)] {
+            let form = DialogForm {
+                ram_size: size.into(),
+                ram_size_unit: unit,
+                ..valid_ram_form()
+            };
+            let checked = check(&form, &ram_base(None), &[], &Looked::default());
+            assert_eq!(checked.errors, [], "{size}");
+        }
+    }
+
+    /// OD-10: above half of this PC's memory warns, and Save stays on.
+    #[test]
+    fn above_half_of_memory_the_size_warns_and_saves() {
+        let at = |gb: &str| {
+            let form = DialogForm {
+                ram_size: gb.into(),
+                ..valid_ram_form()
+            };
+            check(&form, &ram_base(None), &[], &Looked::default())
+        };
+        assert_eq!(at("8").size_warning, None, "exactly half");
+        let above = at("9");
+        assert_eq!(
+            above.size_warning,
+            Some(SizeWarning::MoreThanHalf {
+                physical_memory: 16 * GIB
+            })
+        );
+        assert!(above.can_save());
+    }
+
+    #[test]
+    fn a_size_typed_with_its_unit_is_split() {
+        assert_eq!(split_size_unit("4 GB"), Some(("4".to_owned(), UNIT_GB)));
+        assert_eq!(split_size_unit("512mb"), Some(("512".to_owned(), UNIT_MB)));
+        assert_eq!(split_size_unit(" 2g "), Some(("2".to_owned(), UNIT_GB)));
+        assert_eq!(split_size_unit("64 MiB"), Some(("64".to_owned(), UNIT_MB)));
+        for text in ["4", "", "GB", "4 TB", "4.5 GB", "4 G B"] {
+            assert_eq!(split_size_unit(text), None, "{text}");
+        }
+    }
+
+    /// FR-RAM-03: the timer is read only when it is chosen, and is 5–1440 minutes.
+    #[test]
+    fn the_timer_counts_only_when_chosen() {
+        for (every, problem) in [
+            ("4", Some(Problem::SaveEveryOutOfRange)),
+            ("x", Some(Problem::SaveEveryOutOfRange)),
+            ("", Some(Problem::SaveEveryOutOfRange)),
+            ("5", None),
+            ("1440", None),
+        ] {
+            let form = DialogForm {
+                persistence: SAVE_ON_A_TIMER,
+                save_every: every.into(),
+                ..valid_ram_form()
+            };
+            let checked = check(&form, &ram_base(None), &[], &Looked::default());
+            assert_eq!(problem_of(&checked, Field::SaveEvery), problem, "{every}");
+            let without = DialogForm {
+                persistence: SAVE_ON_UNMOUNT,
+                ..form
+            };
+            let checked = check(&without, &ram_base(None), &[], &Looked::default());
+            assert_eq!(checked.errors, [], "{every}");
+            assert_eq!(
+                ram_of_profile(&checked.profile).persistence,
+                Persistence::Snapshot { every_mins: None }
+            );
+        }
+    }
+
+    /// FR-RAM-08: a chosen folder holds Save up until it has been looked at, off this thread; one on
+    /// a DriveMount drive is refused without being looked at.
+    #[test]
+    fn an_image_folder_holds_save_up_until_it_has_been_looked_at() {
+        let folder = PathBuf::from(r"D:\images");
+        let form = DialogForm {
+            image_folder: r" D:\images ".into(),
+            ..valid_ram_form()
+        };
+        let base = ram_base(None);
+        let mut looked = Looked::default();
+        let checked = check(&form, &base, &[], &looked);
+        assert_eq!(checked.pending_folder.as_ref(), Some(&folder));
+        assert_eq!(checked.errors, [], "nothing to mark yet");
+        assert!(!checked.can_save());
+
+        looked
+            .folders
+            .answer(folder.clone(), Err(Problem::FolderMissing));
+        let checked = check(&form, &base, &[], &looked);
+        assert_eq!(
+            problem_of(&checked, Field::ImageFolder),
+            Some(Problem::FolderMissing)
+        );
+        assert_eq!(checked.pending_folder, None);
+
+        looked.folders.answer(folder.clone(), Ok(()));
+        let checked = check(&form, &base, &[], &looked);
+        assert!(checked.can_save());
+        assert_eq!(ram_of_profile(&checked.profile).image_dir, Some(folder));
+
+        looked.held = vec![DriveLetter::new('D').unwrap()];
+        let checked = check(&form, &base, &[], &looked);
+        assert_eq!(
+            problem_of(&checked, Field::ImageFolder),
+            Some(Problem::FolderOnDriveMount)
+        );
+        assert_eq!(checked.pending_folder, None);
+
+        let relative = DialogForm {
+            image_folder: "images".into(),
+            ..valid_ram_form()
+        };
+        let checked = check(&relative, &base, &[], &Looked::default());
+        assert_eq!(
+            problem_of(&checked, Field::ImageFolder),
+            Some(Problem::FolderNotFull)
+        );
+        assert_eq!(checked.pending_folder, None);
+    }
+
+    /// From a newer DriveMount's file: the dropdown shows nothing, the rule marks it, and choosing a
+    /// mode clears it.
+    #[test]
+    fn continuous_from_a_newer_file_is_marked_until_another_mode_is_chosen() {
+        let mut ram = RamProfile::new(1024);
+        ram.persistence = Persistence::Continuous { delay_ms: 1000 };
+        let profile = Profile::new("Scratch", Protocol::Ram(ram));
+        let base = ram_base(Some(profile.clone()));
+        let form = form_of(&profile, &base.drives);
+        assert_eq!(form.persistence, CONTINUOUS);
+        let checked = check(&form, &base, &[], &Looked::default());
+        assert_eq!(
+            problem_of(&checked, Field::Persistence),
+            Some(Problem::ContinuousNotYet)
+        );
+        let chosen = DialogForm {
+            persistence: SAVE_ON_UNMOUNT,
+            ..form
+        };
+        assert!(check(&chosen, &base, &[], &Looked::default()).can_save());
+    }
+
+    /// FR-PROF-08, FR-RAM-11: while it is mounted only its name and *Mount at start* change.
+    #[test]
+    fn a_mounted_ram_disk_changes_only_its_name_and_start() {
+        let original = Profile::new("Scratch", Protocol::Ram(RamProfile::new(4096)));
+        let base = Base {
+            locked: true,
+            ..ram_base(Some(original.clone()))
+        };
         let form = DialogForm {
             name: "Scratch 2".into(),
             mount_on_start: true,
-            ..form_of(&profile, &base.drives)
+            ram_size: "8".into(),
+            persistence: SAVE_ON_UNMOUNT,
+            image_folder: r"D:\elsewhere".into(),
+            network_drive: true,
+            ..form_of(&original, &base.drives)
         };
-        let checked = check(&form, &base, &[], &KeyChecks::default());
-        assert_eq!(checked.profile.protocol, profile.protocol);
-        assert_eq!(checked.profile.name, "Scratch 2");
-        assert!(checked.profile.mount_on_start && !checked.profile.auto_reconnect);
+        let checked = check(&form, &base, &[], &Looked::default());
+        assert_eq!(checked.errors, []);
+        assert_eq!(
+            checked.profile,
+            Profile {
+                name: "Scratch 2".to_owned(),
+                mount_on_start: true,
+                ..original
+            }
+        );
+    }
+
+    /// FR-RAM-04: a new disk in *None* or *Save on unmount* without the timer, or a change to either;
+    /// not other edits, nor the timer.
+    #[test]
+    fn the_loss_warning_is_acknowledged_for_new_disks_and_changes_of_mode() {
+        let disk = |persistence| {
+            let mut ram = RamProfile::new(1024);
+            ram.persistence = persistence;
+            Profile::new("Scratch", Protocol::Ram(ram))
+        };
+        let none = disk(Persistence::None);
+        let on_unmount = disk(Persistence::Snapshot { every_mins: None });
+        let timer = disk(Persistence::Snapshot {
+            every_mins: Some(30),
+        });
+        let other_timer = disk(Persistence::Snapshot {
+            every_mins: Some(60),
+        });
+        let sftp = saved("Server", AGENT);
+
+        assert!(needs_loss_acknowledged(&none, None));
+        assert!(needs_loss_acknowledged(&on_unmount, None));
+        assert!(!needs_loss_acknowledged(&timer, None));
+        assert!(needs_loss_acknowledged(&none, Some(&timer)));
+        assert!(needs_loss_acknowledged(&on_unmount, Some(&none)));
+        assert!(needs_loss_acknowledged(&none, Some(&sftp)));
+        assert!(!needs_loss_acknowledged(&none, Some(&none)), "another edit");
+        assert!(!needs_loss_acknowledged(&timer, Some(&none)));
+        assert!(!needs_loss_acknowledged(&other_timer, Some(&timer)));
+        assert!(!needs_loss_acknowledged(&sftp, None));
     }
 
     /// FR-NFS-01's defaults, and AUTH_SYS has nothing to remember.
     #[test]
     fn a_new_nfs_form_makes_a_profile_as_1000_through_the_portmapper() {
         let form = valid_nfs_form();
-        let checked = check(&form, &Base::new(None, false), &[], &KeyChecks::default());
+        let checked = check(&form, &Base::new(None, false), &[], &Looked::default());
         assert_eq!(checked.errors, []);
         assert_eq!(
             checked.profile.protocol,
@@ -1589,7 +2043,7 @@ mod tests {
             ),
         ];
         for (form, field, problem) in cases {
-            let checked = check(&form, &Base::new(None, false), &[], &KeyChecks::default());
+            let checked = check(&form, &Base::new(None, false), &[], &Looked::default());
             assert_eq!(problem_of(&checked, field), Some(problem), "{field:?}");
             assert_eq!(checked.errors.len(), 1, "{field:?}: {:?}", checked.errors);
             let in_advanced = matches!(field, Field::NfsPort | Field::MountPort | Field::Cache);

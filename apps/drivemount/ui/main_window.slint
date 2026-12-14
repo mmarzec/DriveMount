@@ -242,6 +242,7 @@ export component MainWindow inherits Window {
     callback page-take-over();
     callback page-open-drive();
     callback page-copy-path();
+    callback page-save-now();
 
     callback settings-back();
     callback settings-changed();
@@ -268,7 +269,9 @@ export component MainWindow inherits Window {
     callback host-edited(text: string);
     callback server-edited(text: string);
     callback user-edited(text: string);
+    callback size-edited(text: string);
     callback browse-key-file(which: KeyFileBox);
+    callback browse-image-folder();
     callback test-pressed();
     callback cancel-test-pressed();
     callback save-pressed();
@@ -701,6 +704,9 @@ export component MainWindow inherits Window {
                     copy-path => {
                         root.page-copy-path();
                     }
+                    save-now => {
+                        root.page-save-now();
+                    }
                 }
 
                 if root.settings-open && !root.dialog-open: SettingsPage {
@@ -776,8 +782,14 @@ export component MainWindow inherits Window {
                     user-edited(text) => {
                         root.user-edited(text);
                     }
+                    size-edited(text) => {
+                        root.size-edited(text);
+                    }
                     browse(which) => {
                         root.browse-key-file(which);
+                    }
+                    browse-folder => {
+                        root.browse-image-folder();
                     }
                     test => {
                         root.test-pressed();

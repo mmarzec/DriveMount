@@ -187,10 +187,11 @@ pub(super) struct ProfileItem {
     pub id: Uuid,
     /// Its name.
     pub name: String,
-    /// `user@host:path`.
+    /// `user@host:path`. Nothing for a RAM disk, whose tag says what there is to say.
     pub address: String,
-    /// "SSH", "SMB" or "NFS", as the dialog names them. Shown as a tag on its row.
-    pub tag: &'static str,
+    /// "SSH", "SMB" or "NFS", as the dialog names them, or "RAM · 4 GB" with the disk's size (spec
+    /// §7.1). Shown as a tag on its row.
+    pub tag: String,
     /// The letter it is on, or the one it asks for.
     pub letter: Option<DriveLetter>,
     /// Whether it is on that letter now. Otherwise it is dimmed.
@@ -690,11 +691,11 @@ impl ListState {
             id: profile.id,
             name: profile.name.clone(),
             address: address_of(profile),
-            tag: match profile.protocol {
-                Protocol::Sftp(_) => "SSH",
-                Protocol::Smb(_) => "SMB",
-                Protocol::Nfs(_) => "NFS",
-                Protocol::Ram(_) => "RAM",
+            tag: match &profile.protocol {
+                Protocol::Sftp(_) => "SSH".to_owned(),
+                Protocol::Smb(_) => "SMB".to_owned(),
+                Protocol::Nfs(_) => "NFS".to_owned(),
+                Protocol::Ram(ram) => format!("RAM · {}", size_text(ram.size_bytes())),
             },
             letter: live_letter.or(wanted),
             letter_is_live: live_letter.is_some(),
@@ -798,8 +799,8 @@ fn address_of(profile: &Profile) -> String {
         Protocol::Sftp(sftp) => sftp,
         Protocol::Smb(smb) => return smb.unc_with_sub_path(),
         Protocol::Nfs(nfs) => return nfs.address(),
-        // M5-06 settles what a RAM disk's row says.
-        Protocol::Ram(ram) => return size_text(ram.size_bytes()),
+        // Its tag has its size, and it has no address.
+        Protocol::Ram(_) => return String::new(),
     };
     let host = if sftp.host.contains(':') {
         format!("[{}]", sftp.host)
@@ -1018,6 +1019,24 @@ mod tests {
         state.set_can_mount(false);
         assert!(!row(&state, id).primary_enabled);
         assert!(state.mountable().is_empty());
+    }
+
+    /// Spec §7.1: a muted tag with its size in Explorer's units, and no address; a RAM drive needs
+    /// WinFsp too.
+    #[test]
+    fn a_ram_row_shows_its_size_in_its_tag_and_needs_winfsp() {
+        use drivemount_core::profile::RamProfile;
+
+        let disk = |size_mib| Profile::new("Scratch", Protocol::Ram(RamProfile::new(size_mib)));
+        let (big, small, odd) = (disk(4096), disk(512), disk(1536));
+        let ids = [big.id, small.id, odd.id];
+        let mut state = state_with(vec![big, small, odd]);
+        let tags: Vec<String> = ids.iter().map(|id| row(&state, *id).tag).collect();
+        assert_eq!(tags, ["RAM · 4 GB", "RAM · 512 MB", "RAM · 1.5 GB"]);
+        assert_eq!(row(&state, ids[0]).address, "");
+
+        state.set_can_mount(false);
+        assert!(!row(&state, ids[0]).primary_enabled);
     }
 
     #[test]

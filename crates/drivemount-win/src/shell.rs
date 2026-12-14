@@ -9,9 +9,13 @@ use std::path::{Path, PathBuf};
 
 use drivemount_vfs::DriveLetter;
 use windows::Win32::Foundation::{
-    ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, LPARAM, RECT, WIN32_ERROR, WPARAM,
+    ERROR_CANCELLED, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, LPARAM, RECT, WIN32_ERROR, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONULL, MonitorFromRect};
+use windows::Win32::System::Com::{
+    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoCreateInstance,
+    CoInitializeEx, CoTaskMemFree, CoUninitialize,
+};
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey,
     RegCreateKeyExW, RegDeleteTreeW, RegSetValueExW,
@@ -22,6 +26,10 @@ use windows::Win32::UI::Controls::Dialogs::{
     OPENFILENAMEW,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CAPITAL};
+use windows::Win32::UI::Shell::{
+    FOS_FORCEFILESYSTEM, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog,
+    IShellItem, SHCreateItemFromParsingName, SIGDN_FILESYSPATH,
+};
 use windows::Win32::UI::Shell::{
     SHCNE_DRIVEADD, SHCNE_DRIVEREMOVED, SHCNE_ID, SHCNF_PATHW, SHChangeNotify, ShellExecuteW,
 };
@@ -470,6 +478,75 @@ pub fn pick_file(title: &str, start_in: Option<&Path>) -> io::Result<Option<Path
             "the file dialog could not be shown: code {:#x}",
             code.0
         )))
+    }
+}
+
+/// Asks the user to choose a folder, starting in `start_in` if it is there. `None` if they
+/// cancelled. Only folders of the file system can be chosen, not libraries or *This PC*.
+///
+/// This blocks until they answer, so it belongs on a thread of its own, which may be any: it sets
+/// COM up on it for the dialog, and takes it down again.
+///
+/// # Errors
+/// If the dialog could not be shown, or what was chosen has no path.
+pub fn pick_folder(title: &str, start_in: Option<&Path>) -> io::Result<Option<PathBuf>> {
+    // SAFETY: takes no pointers; matched by `CoUninitialize` below when it succeeds.
+    let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
+    if com.is_err() {
+        return Err(io::Error::other(windows::core::Error::from(com)));
+    }
+    let chosen = show_folder_dialog(title, start_in);
+    // SAFETY: matches the `CoInitializeEx` above, on this thread, after every COM object of the
+    // dialog has been dropped.
+    unsafe { CoUninitialize() };
+    chosen
+}
+
+fn show_folder_dialog(title: &str, start_in: Option<&Path>) -> io::Result<Option<PathBuf>> {
+    let title = wide(title);
+    // SAFETY: COM is set up on this thread, and the class id is the system's.
+    let dialog: IFileOpenDialog =
+        unsafe { CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER) }
+            .map_err(io::Error::other)?;
+    // SAFETY: `dialog` is a live object, and `title` a nul-terminated string that outlives the call.
+    unsafe {
+        let options = dialog.GetOptions().map_err(io::Error::other)?;
+        dialog
+            .SetOptions(options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST)
+            .map_err(io::Error::other)?;
+        dialog
+            .SetTitle(PCWSTR(title.as_ptr()))
+            .map_err(io::Error::other)?;
+    }
+    // A folder that is not there starts it where Windows would.
+    if let Some(folder) = start_in {
+        let folder = wide(folder);
+        // SAFETY: `folder` is a nul-terminated string that outlives the call.
+        let item: windows::core::Result<IShellItem> =
+            unsafe { SHCreateItemFromParsingName(PCWSTR(folder.as_ptr()), None) };
+        if let Ok(item) = item {
+            // SAFETY: both objects are live.
+            let _ = unsafe { dialog.SetFolder(&item) };
+        }
+    }
+    // SAFETY: `dialog` is a live object; with no owner it is a window of its own.
+    if let Err(error) = unsafe { dialog.Show(None) } {
+        return if error.code() == ERROR_CANCELLED.to_hresult() {
+            Ok(None)
+        } else {
+            Err(io::Error::other(error))
+        };
+    }
+    // SAFETY: the dialog was answered, so it has a result, and the path it gives is freed below.
+    unsafe {
+        let item = dialog.GetResult().map_err(io::Error::other)?;
+        let path = item
+            .GetDisplayName(SIGDN_FILESYSPATH)
+            .map_err(io::Error::other)?;
+        let text = path.to_string();
+        CoTaskMemFree(Some(path.0.cast_const().cast()));
+        text.map(|text| Some(PathBuf::from(text)))
+            .map_err(io::Error::other)
     }
 }
 

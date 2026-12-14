@@ -371,6 +371,20 @@ impl Engine {
                     to_ui(Box::new(move |ui| ui.key_file_picked(which, path)));
                 });
             }
+            UiCommand::PickImageFolder { title, start_in } => {
+                on_a_thread_of_its_own(move || {
+                    let path =
+                        shell::pick_folder(&title, start_in.as_deref()).unwrap_or_else(|error| {
+                            warn!(%error, "the folder dialog failed");
+                            None
+                        });
+                    to_ui(Box::new(move |ui| ui.image_folder_picked(path)));
+                });
+            }
+            // M5-08 saves images; until then the page does not offer it.
+            UiCommand::SaveNow(id) => {
+                warn!(%id, "this DriveMount does not save RAM disk images yet");
+            }
             UiCommand::OpenFileLocation(file) => {
                 on_a_thread_of_its_own(move || {
                     if let Err(error) = shell::show_in_explorer(&file) {

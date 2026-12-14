@@ -40,7 +40,7 @@ mod preview {
     use drivemount_smb::{DriveStatus, OtherDrive};
     use drivemount_vfs::{ConnectError, DriveLetter, MountError};
     use drivemount_win::drives::{Space, is_letter_free};
-    use drivemount_win::shell::pick_file;
+    use drivemount_win::shell::{pick_file, pick_folder};
     use slint::Timer;
     use uuid::Uuid;
 
@@ -123,6 +123,15 @@ export = "/volume1/data"
 uid = 1026
 gid = 100
 drive_letter = "N"
+
+[[profiles]]
+id = "00000000-0000-4000-8000-00000000000a"
+name = "Scratch"
+protocol = "ram"
+size_mib = 4096
+persistence = "snapshot"
+save_every_mins = 30
+drive_letter = "R"
 
 [[profiles]]
 id = "00000000-0000-4000-8000-000000000007"
@@ -396,7 +405,11 @@ drive_letter = "M"
             UiCommand::PickKeyFile { which, title } => {
                 ui.key_file_picked(which, pick_file(&title, None).ok().flatten());
             }
+            UiCommand::PickImageFolder { title, start_in } => {
+                ui.image_folder_picked(pick_folder(&title, start_in.as_deref()).ok().flatten());
+            }
             UiCommand::CancelTest { .. }
+            | UiCommand::SaveNow(_)
             | UiCommand::OpenFileLocation(_)
             | UiCommand::OpenInExplorer(..)
             | UiCommand::CopyText(_)

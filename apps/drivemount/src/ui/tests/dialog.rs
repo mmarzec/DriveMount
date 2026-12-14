@@ -1799,6 +1799,8 @@ fn the_card_holds_its_last_row_for_each_protocol() {
         ("SMB", false, "Mount when DriveMount starts"),
         ("NFS", false, "Advanced"),
         ("NFS", true, "Cache (s)"),
+        ("RAM disk", false, "Advanced"),
+        ("RAM disk", true, "Show as network drive"),
     ] {
         // Afresh each time: scrolled down, the selector is out of reach.
         fixture.open_new();
@@ -1825,6 +1827,52 @@ fn the_card_holds_its_last_row_for_each_protocol() {
         );
         fixture.press_front("Cancel");
     }
+}
+
+/// FR-RAM-02, FR-RAM-04: with both long warnings showing, wrapped across the card, the RAM form's
+/// last row still ends inside it.
+#[test]
+fn the_ram_card_holds_its_last_row_with_both_warnings() {
+    let Some(memory) = drivemount_win::memory::physical() else {
+        return;
+    };
+    let fixture = Fixture::new(Vec::new());
+    let bottom = |element: &ElementHandle| element.absolute_position().y + element.size().height;
+    fixture.open_new();
+    fixture.choose_auth("RAM disk");
+    // Six tenths of this PC's memory: above half, so it warns, and below the most allowed.
+    let mib = memory / (1 << 20) * 6 / 10;
+    choose_in_ram_form(&fixture, |form| {
+        form.ram_size = mib.to_string().into();
+        form.ram_size_unit = 0;
+    });
+    assert!(!fixture.ui.window().get_marks().size_warning.is_empty());
+    assert!(
+        !fixture
+            .ui
+            .window()
+            .get_dialog_view()
+            .loss_warning
+            .is_empty()
+    );
+    fixture.press("Advanced");
+    fixture.scroll_dialog_down();
+    let last = fixture
+        .labelled("Show as network drive")
+        .expect("the last row");
+    let row_top = last.absolute_position().y;
+    let card = ElementHandle::find_by_element_type_name(fixture.ui.window(), "Card")
+        .find(|card| {
+            let top = card.absolute_position().y;
+            top <= row_top && row_top <= bottom(card)
+        })
+        .expect("the last row starts below the card");
+    assert!(
+        bottom(&last) <= bottom(&card),
+        "the last row ends at {}, the card at {}",
+        bottom(&last),
+        bottom(&card)
+    );
 }
 
 /// A drive another program mapped, as Windows lists it (FR-SMB-09).
@@ -1974,4 +2022,288 @@ fn only_an_smb_drive_can_be_taken_over() {
     fixture.ui.window().invoke_row_take_over(0);
     assert!(!fixture.dialog_is_open());
     assert!(fixture.take_sent().is_empty());
+}
+
+/// A RAM disk's boxes, as the dropdowns would set them: the tests cannot open a dropdown.
+fn choose_in_ram_form(
+    fixture: &Fixture,
+    change: impl FnOnce(&mut super::super::generated::DialogForm),
+) {
+    let mut form = fixture.ui.window().get_form();
+    change(&mut form);
+    fixture.ui.window().set_form(form);
+    fixture.ui.inner.form_edited();
+}
+
+fn ram_disk(
+    name: &str,
+    persistence: drivemount_core::profile::Persistence,
+) -> drivemount_core::profile::Profile {
+    use drivemount_core::profile::{Profile, RamProfile};
+    let mut ram = RamProfile::new(4096);
+    ram.persistence = persistence;
+    let mut profile = Profile::new(name, Protocol::Ram(ram));
+    profile.drive = DriveChoice::Letter(letter('R'));
+    profile
+}
+
+/// FR-RAM-01, FR-RAM-04: its own boxes and no connection's; Save asks once what it can lose, and
+/// saves a 1 GB disk that keeps nothing.
+#[test]
+fn a_new_ram_disk_asks_once_what_it_can_lose_then_saves() {
+    use drivemount_core::profile::RamProfile;
+
+    let fixture = Fixture::new(Vec::new());
+    fixture.open_new();
+    fixture.choose_auth("RAM disk");
+    fixture.type_in("Name", "Scratch");
+    assert_eq!(fixture.box_holds("Size"), "1");
+    for other in [
+        "Host",
+        "User",
+        "Server",
+        "Export",
+        "Password",
+        "Test connection",
+    ] {
+        assert!(fixture.labelled(other).is_none(), "{other}");
+    }
+    let view = fixture.ui.window().get_dialog_view();
+    assert!(
+        view.memory_text.starts_with("This PC has "),
+        "{}",
+        view.memory_text
+    );
+    let lost = "Everything on this drive is lost when it is unmounted, when DriveMount quits and \
+                when Windows restarts.";
+    assert_eq!(view.loss_warning, lost);
+    // The default folder, under the new profile's id.
+    let placeholder = view.image_folder_placeholder.to_string();
+    assert!(
+        placeholder.contains(r"DriveMount\ramdisks\"),
+        "{placeholder}"
+    );
+    assert!(fixture.can_save() && !fixture.can_test());
+
+    fixture.press("Save");
+    assert!(fixture.take_sent().is_empty(), "asked first");
+    assert_eq!(
+        fixture.ui.window().get_question(),
+        format!("Create RAM disk \"Scratch\"? {lost}")
+    );
+    assert_eq!(fixture.ui.window().get_question_yes(), "Create");
+    fixture.ui.inner.answer(false);
+    assert!(fixture.take_sent().is_empty());
+    assert!(fixture.dialog_is_open());
+
+    fixture.press("Save");
+    fixture.ui.inner.answer(true);
+    let (saved, secrets) = fixture.take_save();
+    assert!(secrets.0.is_empty());
+    assert_eq!(saved.protocol, Protocol::Ram(RamProfile::new(1024)));
+    assert!(!saved.read_only && !saved.auto_reconnect);
+}
+
+/// OD-9: the warning follows the mode; the timer has its box, its rule and its sentence, and a disk
+/// with the timer is saved without asking.
+#[test]
+fn the_loss_warning_follows_the_mode_and_the_timer_asks_nothing() {
+    use drivemount_core::profile::Persistence;
+
+    let fixture = Fixture::new(Vec::new());
+    fixture.open_new();
+    fixture.choose_auth("RAM disk");
+    fixture.type_in("Name", "Scratch");
+    let warning = || {
+        fixture
+            .ui
+            .window()
+            .get_dialog_view()
+            .loss_warning
+            .to_string()
+    };
+    let on_unmount = "Changes since the last save are lost if DriveMount or Windows stops without \
+                      unmounting: a crash, a power cut or a forced shutdown.";
+
+    choose_in_ram_form(&fixture, |form| form.persistence = 1);
+    assert_eq!(warning(), on_unmount);
+    assert!(fixture.labelled("Save every (minutes)").is_none());
+
+    choose_in_ram_form(&fixture, |form| form.persistence = 2);
+    assert_eq!(fixture.box_holds("Save every (minutes)"), "30");
+    assert_eq!(warning(), format!("{on_unmount} Saved every 30 minutes."));
+    fixture.type_in("Save every (minutes)", "4");
+    assert_eq!(
+        fixture.ui.window().get_marks().save_every,
+        "Save every 5 to 1440 minutes"
+    );
+    assert_eq!(warning(), on_unmount, "no timer to speak of");
+    assert!(!fixture.can_save());
+    fixture.type_in("Save every (minutes)", "60");
+    assert_eq!(warning(), format!("{on_unmount} Saved every 60 minutes."));
+
+    fixture.press("Save");
+    let (saved, _) = fixture.take_save();
+    let Protocol::Ram(ram) = &saved.protocol else {
+        panic!("not a RAM disk");
+    };
+    assert_eq!(
+        ram.persistence,
+        Persistence::Snapshot {
+            every_mins: Some(60)
+        }
+    );
+    assert_eq!(fixture.ui.window().get_question(), "");
+}
+
+/// "4 GB" typed into Size goes into both boxes; a size this PC cannot have is marked with its limit.
+#[test]
+fn a_size_typed_with_its_unit_fills_both_boxes() {
+    let fixture = Fixture::new(Vec::new());
+    fixture.open_new();
+    fixture.choose_auth("RAM disk");
+    fixture.type_in("Name", "Scratch");
+    fixture.type_in("Size", "512 MB");
+    assert_eq!(fixture.box_holds("Size"), "512");
+    assert_eq!(fixture.ui.window().get_form().ram_size_unit, 0);
+    assert!(fixture.can_save());
+
+    fixture.type_in("Size", "99999 GB");
+    assert_eq!(fixture.ui.window().get_form().ram_size_unit, 1);
+    let marked = fixture.ui.window().get_marks().size.to_string();
+    assert!(marked.starts_with("Size must be 16 MB to "), "{marked}");
+    assert!(!fixture.can_save());
+}
+
+/// FR-RAM-08: a chosen folder is looked at off the UI thread before Save; one on a DriveMount drive
+/// is refused at once; *Browse…* asks the engine's side and fills the box.
+#[test]
+fn an_image_folder_is_looked_at_before_it_can_be_saved() {
+    let dir = tempfile::tempdir().unwrap();
+    let mounted = profile("Server");
+    let mounted_id = mounted.id;
+    let fixture = Fixture::new(vec![mounted]);
+    fixture.set_state(mounted_id, MountState::Mounted, Some('Q'));
+    fixture.open_new();
+    fixture.choose_auth("RAM disk");
+    fixture.type_in("Name", "Scratch");
+    choose_in_ram_form(&fixture, |form| form.persistence = 2);
+
+    fixture.type_in("Image folder", &dir.path().display().to_string());
+    assert!(!fixture.can_save(), "not looked at yet");
+    assert_eq!(fixture.ui.window().get_marks().image_folder, "");
+    fixture.wait_until("the folder is looked at", Fixture::can_save);
+
+    fixture.type_in(
+        "Image folder",
+        &dir.path().join("gone").display().to_string(),
+    );
+    fixture.wait_until("the missing folder is marked", |fixture| {
+        fixture.ui.window().get_marks().image_folder == "This folder does not exist"
+    });
+
+    fixture.type_in("Image folder", r"Q:\images");
+    assert_eq!(
+        fixture.ui.window().get_marks().image_folder,
+        "Choose a folder that is not on a DriveMount drive"
+    );
+
+    fixture.press("Choose image folder");
+    let sent = fixture.take_sent();
+    assert!(
+        matches!(
+            sent.as_slice(),
+            [UiCommand::PickImageFolder { start_in: Some(start), .. }] if start == Path::new(r"Q:\images")
+        ),
+        "{sent:?}"
+    );
+    fixture
+        .ui
+        .image_folder_picked(Some(dir.path().to_path_buf()));
+    assert_eq!(
+        fixture.box_holds("Image folder"),
+        dir.path().display().to_string()
+    );
+    fixture.wait_until("the chosen folder is looked at", Fixture::can_save);
+    fixture.press("Save");
+    let (saved, _) = fixture.take_save();
+    let Protocol::Ram(ram) = &saved.protocol else {
+        panic!("not a RAM disk");
+    };
+    assert_eq!(ram.image_dir.as_deref(), Some(dir.path()));
+}
+
+/// A saved RAM disk opens in its boxes and saves as it was without asking; changing it to a mode
+/// that can lose more asks "Save changes to R:?".
+#[test]
+fn a_ram_disk_opens_in_its_boxes_and_a_change_of_mode_asks() {
+    use drivemount_core::profile::Persistence;
+
+    let timer = Persistence::Snapshot {
+        every_mins: Some(30),
+    };
+    let mut saved = ram_disk("Scratch", timer);
+    if let Protocol::Ram(ram) = &mut saved.protocol {
+        ram.network_drive = true;
+    }
+    let fixture = Fixture::new(vec![saved.clone()]);
+    fixture.open_selected();
+    assert_eq!(fixture.box_holds("Size"), "4");
+    assert_eq!(fixture.box_holds("Save every (minutes)"), "30");
+    assert_eq!(fixture.box_holds("Image folder"), "");
+    fixture.press("Advanced");
+    fixture.scroll_dialog_down();
+    let network = fixture.labelled("Show as network drive").unwrap();
+    assert_eq!(network.accessible_checked(), Some(true));
+    for other in ["Reconnect automatically", "Read-only", "Cache (s)"] {
+        assert!(fixture.labelled(other).is_none(), "{other}");
+    }
+
+    fixture.press_front("Save");
+    let (changed, _) = fixture.take_save();
+    assert_eq!(changed, saved);
+    fixture.ui.save_finished(Ok(()));
+
+    fixture.open_selected();
+    choose_in_ram_form(&fixture, |form| form.persistence = 0);
+    fixture.press_front("Save");
+    assert!(fixture.take_sent().is_empty(), "asked first");
+    assert_eq!(
+        fixture.ui.window().get_question(),
+        "Save changes to R:? Everything on this drive is lost when it is unmounted, when \
+         DriveMount quits and when Windows restarts."
+    );
+    assert_eq!(fixture.ui.window().get_question_yes(), "Save");
+    fixture.ui.inner.answer(true);
+    let (changed, _) = fixture.take_save();
+    let Protocol::Ram(ram) = &changed.protocol else {
+        panic!("not a RAM disk");
+    };
+    assert_eq!(ram.persistence, Persistence::None);
+}
+
+/// FR-PROF-08, FR-RAM-11: mounted, its own boxes are locked, and its name is not.
+#[test]
+fn a_mounted_ram_disk_locks_its_boxes() {
+    use drivemount_core::profile::Persistence;
+
+    let saved = ram_disk("Scratch", Persistence::None);
+    let id = saved.id;
+    let fixture = Fixture::new(vec![saved]);
+    fixture.set_state(id, MountState::Mounted, Some('R'));
+    fixture.open_selected();
+    assert!(fixture.ui.window().get_dialog_view().locked);
+    for locked in ["Size", "Image folder"] {
+        assert!(!fixture.box_is_enabled(locked), "{locked}");
+    }
+    assert!(fixture.box_is_enabled("Name"));
+    fixture.type_in("Name", "Scratch 2");
+    fixture.press_front("Save");
+    let (changed, _) = fixture.take_save();
+    assert_eq!(changed.name, "Scratch 2");
+    assert_eq!(
+        fixture.ui.window().get_question(),
+        "",
+        "the mode did not change"
+    );
 }

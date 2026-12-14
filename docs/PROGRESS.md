@@ -2,6 +2,32 @@
 
 Notes for the next session: decisions, open issues and anything half-done. Newest first.
 
+## 2026-12-14: M5-06 RAM disk UI
+
+**Status: done; M5-06 ticked, committed on `main`. H-06 (the owner looks at the form, row and page) is still to do.** `fmt`, `clippy --workspace --all-targets -D warnings`, `cargo deny`, the SPDX check and `cargo test --workspace` (1,461 passed, 220 ignored as before) pass.
+
+- **Form** (`ui/form.rs`, `ui/dialog.rs`, `dialog.slint`): *RAM disk* is the fourth segment. Size is a box and an MB/GB choice, with "This PC has 63.9 GB" under it (`profile::memory_text`, rounded to the nearest tenth). Persistence is a drop-down; its third choice shows a minutes box. Image folder has *Browse…*, and an empty box means the default folder, shown as the placeholder. *Advanced* holds only *Show as network drive* and its note. Host, login, *Test connection*, *Reconnect*, *Read-only* and Cache are gone for RAM.
+  - A new disk starts at 1 GB, *None* and 30 minutes (the spec named no default; now §7.2 does). A disk opens in GB when its size is a whole number of GB.
+  - A size typed with its unit ("4 GB", "512m", "2GiB") is split into the box and the choice.
+  - The M5-04 stop-gap that kept a RAM profile's fields through the dialog is gone: `build` makes the RAM profile from the boxes.
+- **Checks:** `form::check` now takes `Looked` (key files, image folders and the letters held), and gives `Surroundings` the PC's memory and the held letters. So a folder on a mounted drive's letter, or on a letter any profile prefers, is refused without looking. Other folders are probed off the UI thread (`probe_image_dir`, `Posted::FolderChecked`), as key files are, and Save waits for the answer (`Checked::pending_folder`).
+  - A disk saved by a newer DriveMount in *Continuous* opens with no mode chosen and the box marked until one is chosen.
+- **Loss warning and acknowledgement (FR-RAM-04):** the amber text under Persistence follows the mode, and adds "Saved every 30 minutes." with the timer (dropped while the minutes box is wrong). Save asks "Create RAM disk R:? …" [Create] for a new disk, or "Save changes to R:? …" [Save] for a change of mode, only when `needs_loss_acknowledged` says so (*None*, or *Save on unmount* without the timer, and a mode that differs from the saved one). With *Auto*, the name stands for the letter.
+- **The card's height, again:** the size warning (above 50%) and the loss warning wrapped inside a `FormRow`, and the card, sized by its preferred height, cut *Advanced* off (as with M4-05's NFS note). They are now `Text`s of the card's own column, full width, which are measured right. `the_ram_card_holds_its_last_row_with_both_warnings` checks it with both showing. Putting the texts under the row in a padded `VerticalLayout` instead broke SMB's card.
+- **Browse:** `drivemount_win::shell::pick_folder` (`IFileOpenDialog` with `FOS_PICKFOLDERS`) runs on its own thread from the engine (`UiCommand::PickImageFolder`), starting at the folder typed or the default one.
+- **Row and page:** the row's tag is "RAM · 4 GB" (`ProfileItem.tag` is now a `String`). The page shows Size, Used ("1.2 GB of 4 GB" from the space readings the list already takes, only while mounted), Persistence, *Last saved*, Image folder ("… (default)"), Drive, *Shown as* and *Mount at start*.
+  - Until M5-08 saves images (`SAVES_RAM_IMAGES`), *Last saved* reads "Never" in mode 2 and *Save now* is not shown. `UiCommand::SaveNow` exists, and the engine only logs it for now.
+- **Screenshots** of `examples/main_window.rs` (which gained the "Scratch" RAM disk) at 100% and `SLINT_SCALE_FACTOR=1.5`, light and dark: the list, a new RAM form, the edit form closed and with *Advanced*, the page, and the page mounted. They are in the session's scratch folder, not kept. The example's mount gives no free space, so *Used* shows only in the window test.
+- **Tests added:**
+  - `form.rs`: 10 tests.
+  - `tests/dialog.rs`: 7 tests, plus RAM in the card test.
+  - `tests/ram.rs`: 3 tests (row tag; page lines, *Used* while mounted, and `can_save_now` following `SAVES_RAM_IMAGES`).
+  - `list.rs` and `page.rs`: 1 each.
+  - The rows are in TRACEABILITY under FR-RAM-01 to 04 and 08.
+- **Noticed:** an incremental build hit a rustc panic (`setup_dep_graph`) once; `CARGO_INCREMENTAL=0` built fine.
+- **Left for later:** *Save now* and *Last saved* with a time (M5-08); the user guide's RAM disk section (M5-10).
+- **Next:** H-06 for this form, then M5-07 (image).
+
 ## 2026-12-14: M5-05 RAM disk backend and engine
 
 **Status: done; M5-05 ticked, on branch `feat/m5-05-ram-backend` (not merged).** `fmt`, `clippy --workspace --all-targets -D warnings`, `cargo deny`, the SPDX check and `cargo test --workspace` (1,440 passed, 220 ignored: the 215 before and `ram_drive.rs`'s 5) pass, as do `drivemount-winfsp`'s ignored drive suites (`winfsp_tests`, `explorer`, `write_path`, `lifecycle`).

@@ -8,7 +8,7 @@ import { CheckBox, ComboBox, LineEdit, ScrollView } from "std-widgets.slint";
 import { Theme, Icons, AppButton, Card } from "theme.slint";
 
 export enum AuthChoice { key-file, password, agent, ask }
-export enum ProtocolChoice { ssh, smb, nfs }
+export enum ProtocolChoice { ssh, smb, nfs, ram }
 export enum SmbAuthChoice { password, ask, windows-user }
 export enum KeyFileBox { profile, jump, login }
 
@@ -50,6 +50,16 @@ export struct DialogForm {
     nfs-port: string,
     mount-port: string,
     reserved-port: bool,
+    // RAM disk (FR-RAM-01): a whole number, and 0 for MB or 1 for GB.
+    ram-size: string,
+    ram-size-unit: int,
+    // None, Save on unmount, Save on unmount and every N minutes, as in the dropdown; -1 for none of
+    // them (Continuous, from a newer DriveMount's file).
+    persistence: int,
+    save-every: string,
+    // Empty for the default folder.
+    image-folder: string,
+    network-drive: bool,
 }
 
 // What to say under each box. Empty means nothing.
@@ -77,6 +87,11 @@ export struct DialogMarks {
     gid: string,
     nfs-port: string,
     mount-port: string,
+    size: string,
+    size-warning: string,
+    persistence: string,
+    save-every: string,
+    image-folder: string,
 }
 
 // Everything else Rust decides.
@@ -93,6 +108,10 @@ export struct DialogView {
     // Above the buttons: why Save failed, or why it is off.
     message: string,
     password-placeholder: string,
+    // RAM disk: "This PC has 64 GB", what the chosen mode can lose (OD-9), and the default folder.
+    memory-text: string,
+    loss-warning: string,
+    image-folder-placeholder: string,
 }
 
 // A line of the form: its label, what goes there, and what is wrong with it.
@@ -141,16 +160,16 @@ component FormRow {
                 wrap: word-wrap;
             }
 
-            if root.warning != "": Text {
-                text: root.warning;
-                color: Theme.amber;
-                wrap: word-wrap;
-            }
-
             if root.note != "": Text {
                 text: root.note;
                 font-size: Theme.small-size;
                 color: Theme.text-muted;
+                wrap: word-wrap;
+            }
+
+            if root.warning != "": Text {
+                text: root.warning;
+                color: Theme.amber;
                 wrap: word-wrap;
             }
         }
@@ -304,7 +323,10 @@ export component ProfileDialog {
     // NFS: server:/export pasted into Server is split.
     callback server-edited(text: string);
     callback user-edited(text: string);
+    // RAM disk: "4 GB" typed into Size goes into the box and the unit beside it.
+    callback size-edited(text: string);
     callback browse(which: KeyFileBox);
+    callback browse-folder();
     callback test();
     callback cancel-test();
     callback save();
@@ -315,13 +337,17 @@ export component ProfileDialog {
     property <bool> ssh: root.form.protocol == ProtocolChoice.ssh;
     property <bool> smb: root.form.protocol == ProtocolChoice.smb;
     property <bool> nfs: root.form.protocol == ProtocolChoice.nfs;
+    property <bool> ram: root.form.protocol == ProtocolChoice.ram;
     // SMB's *Current Windows user* sends neither user nor domain.
     property <bool> smb-login: root.smb && root.form.smb-auth != SmbAuthChoice.windows-user;
 
-    // After a prompt: it most likely came from Test connection.
+    // After a prompt: it most likely came from Test connection. The button is not there for a RAM
+    // disk, so it is flipped this, and takes the focus if it is.
     public function focus-again() {
-        test-button.focus();
+        root.refocus-test = !root.refocus-test;
     }
+
+    property <bool> refocus-test;
 
     init => {
         name-box.focus();
@@ -427,6 +453,16 @@ export component ProfileDialog {
                                     root.edited();
                                 }
                             }
+
+                            Segment {
+                                text: @tr("RAM disk");
+                                enabled: root.editable;
+                                checked: root.ram;
+                                chosen => {
+                                    root.form.protocol = ProtocolChoice.ram;
+                                    root.edited();
+                                }
+                            }
                         }
                     }
 
@@ -440,6 +476,109 @@ export component ProfileDialog {
                             accessible-label: @tr("Name");
                             edited => {
                                 root.edited();
+                            }
+                        }
+                    }
+
+                    // FR-RAM-01, FR-RAM-02: under it this PC's memory, and above half of it a warning.
+                    if root.ram: FormRow {
+                        label: @tr("Size");
+                        problem: root.marks.size;
+                        note: root.view.memory-text;
+
+                        LineEdit {
+                            text <=> root.form.ram-size;
+                            enabled: root.editable;
+                            accessible-label: @tr("Size");
+                            edited(text) => {
+                                root.size-edited(text);
+                            }
+                        }
+
+                        ComboBox {
+                            width: 72px;
+                            horizontal-stretch: 0;
+                            model: ["MB", "GB"];
+                            current-index <=> root.form.ram-size-unit;
+                            enabled: root.editable;
+                            accessible-label: @tr("Size unit");
+                            selected => {
+                                root.edited();
+                            }
+                        }
+                    }
+
+                    // The long warnings are lines of the card's own, the width of the card: in a form
+                    // row, wrapped text is measured against the wrong width, and a card sized by its
+                    // preferred height would cut its last row off.
+                    if root.ram && root.marks.size-warning != "": Text {
+                        text: root.marks.size-warning;
+                        color: Theme.amber;
+                        wrap: word-wrap;
+                    }
+
+                    // FR-RAM-03, and under it what the chosen mode can lose (FR-RAM-04, OD-9).
+                    if root.ram: FormRow {
+                        label: @tr("Persistence");
+                        problem: root.marks.persistence != "" ? root.marks.persistence : root.marks.save-every;
+
+                        ComboBox {
+                            model: [@tr("None"), @tr("Save on unmount"), @tr("Save on unmount and every N minutes")];
+                            current-index <=> root.form.persistence;
+                            enabled: root.editable;
+                            accessible-label: @tr("Persistence");
+                            selected => {
+                                root.edited();
+                            }
+                        }
+
+                        if root.form.persistence == 2: LineEdit {
+                            width: 56px;
+                            horizontal-stretch: 0;
+                            text <=> root.form.save-every;
+                            enabled: root.editable;
+                            accessible-label: @tr("Save every (minutes)");
+                            edited => {
+                                root.edited();
+                            }
+                        }
+
+                        if root.form.persistence == 2: Text {
+                            text: @tr("min");
+                            vertical-alignment: center;
+                            horizontal-stretch: 0;
+                            accessible-role: none;
+                        }
+                    }
+
+                    if root.ram && root.view.loss-warning != "": Text {
+                        text: root.view.loss-warning;
+                        color: Theme.amber;
+                        wrap: word-wrap;
+                    }
+
+                    // FR-RAM-08: empty for the default folder, which the placeholder shows.
+                    if root.ram: FormRow {
+                        label: @tr("Image folder");
+                        problem: root.marks.image-folder;
+
+                        LineEdit {
+                            text <=> root.form.image-folder;
+                            placeholder-text: root.view.image-folder-placeholder;
+                            enabled: root.editable;
+                            accessible-label: @tr("Image folder");
+                            edited => {
+                                root.edited();
+                            }
+                        }
+
+                        AppButton {
+                            horizontal-stretch: 0;
+                            text: @tr("Browse…");
+                            enabled: root.editable;
+                            accessible-label: @tr("Choose image folder");
+                            clicked => {
+                                root.browse-folder();
                             }
                         }
                     }
@@ -978,7 +1117,22 @@ export component ProfileDialog {
                             }
                         }
 
-                        FormRow {
+                        // FR-RAM-09 (OD-7).
+                        if root.ram: FormRow {
+                            note: @tr("For programs that need a real path; a local disk cannot give one.");
+
+                            CheckBox {
+                                text: @tr("Show as network drive");
+                                checked <=> root.form.network-drive;
+                                enabled: root.editable;
+                                toggled => {
+                                    root.edited();
+                                }
+                            }
+                        }
+
+                        // A RAM disk has no connection to lose, and is never read-only (FR-RAM-01).
+                        if !root.ram: FormRow {
                             CheckBox {
                                 text: @tr("Reconnect automatically");
                                 checked <=> root.form.auto-reconnect;
@@ -989,7 +1143,7 @@ export component ProfileDialog {
                             }
                         }
 
-                        FormRow {
+                        if !root.ram: FormRow {
                             CheckBox {
                                 text: @tr("Read-only");
                                 checked <=> root.form.read-only;
@@ -1000,7 +1154,7 @@ export component ProfileDialog {
                             }
                         }
 
-                        FormRow {
+                        if !root.ram: FormRow {
                             label: @tr("Cache (s)");
                             problem: root.marks.cache;
 
@@ -1032,10 +1186,13 @@ export component ProfileDialog {
             }
         }
 
-        HorizontalLayout {
+        // A RAM disk has no connection to test (FR-PROF-06).
+        if !root.ram: HorizontalLayout {
             spacing: 8px;
 
-            test-button := AppButton {
+            AppButton {
+                property <bool> refocus: root.refocus-test;
+
                 horizontal-stretch: 0;
                 text: root.view.testing ? @tr("Cancel test") : @tr("Test connection");
                 enabled: root.interactive && (root.view.testing || root.view.can-test);
@@ -1045,6 +1202,9 @@ export component ProfileDialog {
                     } else {
                         root.test();
                     }
+                }
+                changed refocus => {
+                    self.focus();
                 }
             }
 

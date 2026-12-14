@@ -57,6 +57,11 @@ pub(super) enum Posted {
         path: PathBuf,
         result: Result<(), Problem>,
     },
+    /// A RAM disk's image folder has been looked at (FR-RAM-08).
+    FolderChecked {
+        path: PathBuf,
+        result: Result<(), Problem>,
+    },
 }
 
 #[derive(Default)]

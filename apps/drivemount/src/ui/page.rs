@@ -4,11 +4,10 @@
 //! nothing of Slint, and holds no text to translate, so all of it can be tested without a window.
 //! Secrets are never part of it.
 
-use drivemount_core::profile::{DriveChoice, Profile, Protocol, SftpAuth, SmbAuth};
+use drivemount_core::profile::{DriveChoice, Persistence, Profile, Protocol, SftpAuth, SmbAuth};
 use drivemount_vfs::DriveLetter;
 
 use super::form::jump_text;
-use super::list::size_text;
 
 /// The port Windows maps SMB shares on.
 const SMB_PORT: u16 = 445;
@@ -39,6 +38,19 @@ pub(super) struct NfsLines {
     pub reserved_port: bool,
 }
 
+/// What only a RAM disk has to show (spec §7.1.1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct RamLines {
+    /// Its size limit, in bytes.
+    pub size_bytes: u64,
+    pub persistence: Persistence,
+    /// The chosen folder, or the default one, which is not chosen. Empty if there is neither.
+    pub image_folder: String,
+    pub image_folder_is_default: bool,
+    /// Shown as a network drive instead of a local disk (FR-RAM-09).
+    pub network_drive: bool,
+}
+
 /// A profile's settings, as the page lists them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Details {
@@ -47,6 +59,8 @@ pub(super) struct Details {
     /// An NFS export: `host` is its server and `remote_path` the export. It has no user, login or
     /// keep-alive.
     pub nfs: Option<NfsLines>,
+    /// A RAM disk: none of the connection's lines count.
+    pub ram: Option<RamLines>,
     pub host: String,
     pub port: u16,
     pub user: String,
@@ -77,6 +91,7 @@ impl Details {
                 return Self {
                     smb: true,
                     nfs: None,
+                    ram: None,
                     host: smb.server.clone(),
                     port: SMB_PORT,
                     user: smb.account(),
@@ -95,16 +110,25 @@ impl Details {
                     keepalive_secs: 0,
                 };
             }
-            // M5-06 gives a RAM disk lines of its own (*Size*, *Used*, *Persistence*, *Last saved*).
             Protocol::Ram(ram) => {
                 return Self {
                     smb: false,
                     nfs: None,
+                    ram: Some(RamLines {
+                        size_bytes: ram.size_bytes(),
+                        persistence: ram.persistence,
+                        image_folder: ram
+                            .image_dir_or_default(profile.id)
+                            .map(|dir| dir.display().to_string())
+                            .unwrap_or_default(),
+                        image_folder_is_default: ram.image_dir.is_none(),
+                        network_drive: ram.network_drive,
+                    }),
                     host: String::new(),
                     port: 0,
                     user: String::new(),
                     login: Login::Ask,
-                    remote_path: size_text(ram.size_bytes()),
+                    remote_path: String::new(),
                     drive,
                     jump_host: String::new(),
                     mount_on_start: profile.mount_on_start,
@@ -117,6 +141,7 @@ impl Details {
             Protocol::Nfs(nfs) => {
                 return Self {
                     smb: false,
+                    ram: None,
                     nfs: Some(NfsLines {
                         uid: nfs.uid,
                         gid: nfs.gid,
@@ -142,6 +167,7 @@ impl Details {
         Self {
             smb: false,
             nfs: None,
+            ram: None,
             host: sftp.host.clone(),
             port: sftp.port,
             user: sftp.username.clone(),
@@ -229,6 +255,47 @@ mod tests {
         assert_eq!(details.login, Login::WindowsUser);
         assert_eq!(details.remote_path, r"\\nas\media\films");
         assert_eq!(details.jump_host, "");
+    }
+
+    #[test]
+    fn a_ram_disk_shows_its_size_mode_folder_and_how_it_is_shown() {
+        use drivemount_core::profile::RamProfile;
+
+        let mut ram = RamProfile::new(4096);
+        ram.persistence = Persistence::Snapshot {
+            every_mins: Some(30),
+        };
+        ram.image_dir = Some(PathBuf::from(r"D:\images"));
+        ram.network_drive = true;
+        let mut profile = Profile::new("Scratch", Protocol::Ram(ram));
+        profile.drive = DriveChoice::Letter(DriveLetter::new('R').unwrap());
+
+        let details = Details::of(&profile);
+        assert_eq!(
+            details.ram,
+            Some(RamLines {
+                size_bytes: 4 << 30,
+                persistence: Persistence::Snapshot {
+                    every_mins: Some(30)
+                },
+                image_folder: r"D:\images".to_owned(),
+                image_folder_is_default: false,
+                network_drive: true,
+            })
+        );
+        assert_eq!(details.drive, DriveLetter::new('R'));
+        assert!(!details.smb && details.nfs.is_none());
+
+        let default = Profile::new("Default", Protocol::Ram(RamProfile::new(64)));
+        let lines = Details::of(&default).ram.unwrap();
+        assert!(lines.image_folder_is_default);
+        if std::env::var_os("LOCALAPPDATA").is_some() {
+            assert!(
+                lines.image_folder.ends_with(&default.id.to_string()),
+                "{}",
+                lines.image_folder
+            );
+        }
     }
 
     #[test]

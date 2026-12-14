@@ -22,6 +22,18 @@ export struct PageView {
     nfs-port: string,
     mount-port: string,
     reserved-port: bool,
+    // A RAM disk (FR-RAM): its size, what it holds while mounted ("1.2 GB of 4 GB", empty otherwise),
+    // its persistence and, in mode 2, its last save; its image folder and how Explorer shows it.
+    ram: bool,
+    ram-size: string,
+    ram-used: string,
+    persistence: string,
+    last-saved: string,
+    image-folder: string,
+    image-folder-is-default: bool,
+    network-drive: bool,
+    // Mode 2, while it is mounted (FR-RAM-05).
+    can-save-now: bool,
     name: string,
     status: RowStatus,
     letter: string,
@@ -77,6 +89,7 @@ export component ConnectionPage {
     callback take-over();
     callback open();
     callback copy-path();
+    callback save-now();
 
     property <bool> is-profile: root.view.kind == EntryKind.profile;
     property <bool> is-external: root.view.kind == EntryKind.external;
@@ -249,17 +262,42 @@ export component ConnectionPage {
                     padding-top: 2px;
                     padding-bottom: 2px;
 
-                    Field {
+                    if root.view.ram: Field {
+                        label: @tr("Size");
+                        value: root.view.ram-size;
+                    }
+
+                    if root.view.ram && root.view.ram-used != "": Field {
+                        label: @tr("Used");
+                        value: root.view.ram-used;
+                    }
+
+                    if root.view.ram: Field {
+                        label: @tr("Persistence");
+                        value: root.view.persistence;
+                    }
+
+                    if root.view.ram && root.view.last-saved != "": Field {
+                        label: @tr("Last saved");
+                        value: root.view.last-saved;
+                    }
+
+                    if root.view.ram: Field {
+                        label: @tr("Image folder");
+                        value: root.view.image-folder-is-default ? @tr("{} (default)", root.view.image-folder) : root.view.image-folder;
+                    }
+
+                    if !root.view.ram: Field {
                         label: root.view.smb ? @tr("Server") : @tr("Host");
                         value: root.view.host;
                     }
 
-                    if !root.view.smb && !root.view.nfs: Field {
+                    if !root.view.ram && !root.view.smb && !root.view.nfs: Field {
                         label: @tr("Port");
                         value: root.view.port;
                     }
 
-                    if !root.view.nfs && (!root.view.smb || root.view.login != LoginKind.windows-user): Field {
+                    if !root.view.ram && !root.view.nfs && (!root.view.smb || root.view.login != LoginKind.windows-user): Field {
                         label: @tr("User");
                         value: root.view.user;
                     }
@@ -269,7 +307,7 @@ export component ConnectionPage {
                         value: root.view.uid + " / " + root.view.gid;
                     }
 
-                    if !root.view.nfs: Field {
+                    if !root.view.ram && !root.view.nfs: Field {
                         label: @tr("Authentication");
                         value: root.view.login == LoginKind.password ? @tr("Password")
                             : root.view.login == LoginKind.key-file ? @tr("Key file: {}", root.view.key-file)
@@ -278,7 +316,7 @@ export component ConnectionPage {
                             : @tr("Ask each time");
                     }
 
-                    Field {
+                    if !root.view.ram: Field {
                         label: root.view.smb ? @tr("Share") : root.view.nfs ? @tr("Export") : @tr("Remote path");
                         value: root.view.remote-path;
                     }
@@ -293,24 +331,30 @@ export component ConnectionPage {
                         value: root.view.jump-host;
                     }
 
+                    if root.view.ram: Field {
+                        label: @tr("Shown as");
+                        value: root.view.network-drive ? @tr("Network drive") : @tr("Local disk");
+                    }
+
                     Field {
                         label: @tr("Mount at start");
                         value: root.view.mount-on-start ? root.yes : root.no;
-                        last: root.view.smb;
+                        last: root.view.smb || root.view.ram;
                     }
 
-                    // Windows reconnects a share itself, and maps it as the server allows.
-                    if !root.view.smb: Field {
+                    // Windows reconnects a share itself, and maps it as the server allows. A RAM disk
+                    // has no connection, and none of these.
+                    if !root.view.smb && !root.view.ram: Field {
                         label: @tr("Reconnect");
                         value: root.view.auto-reconnect ? root.yes : root.no;
                     }
 
-                    if !root.view.smb: Field {
+                    if !root.view.smb && !root.view.ram: Field {
                         label: @tr("Read-only");
                         value: root.view.read-only ? root.yes : root.no;
                     }
 
-                    if !root.view.smb: Field {
+                    if !root.view.smb && !root.view.ram: Field {
                         label: @tr("Cache");
                         value: @tr("{} s", root.view.cache);
                     }
@@ -331,7 +375,7 @@ export component ConnectionPage {
                         last: true;
                     }
 
-                    if !root.view.smb && !root.view.nfs: Field {
+                    if !root.view.smb && !root.view.nfs && !root.view.ram: Field {
                         label: @tr("Keep-alive");
                         value: root.view.keep-alive == "0" ? @tr("Off") : @tr("{} s", root.view.keep-alive);
                         last: true;
@@ -433,6 +477,14 @@ export component ConnectionPage {
                 enabled: root.interactive;
                 clicked => {
                     root.open();
+                }
+            }
+
+            if root.is-profile && root.view.can-save-now: AppButton {
+                text: @tr("Save now");
+                enabled: root.interactive;
+                clicked => {
+                    root.save-now();
                 }
             }
 

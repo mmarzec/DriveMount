@@ -4,15 +4,16 @@
 //! [`form`](super::form) and [`prompts`](super::prompts) work out on screen, and takes what the user
 //! does back to them. All of this runs on the UI thread.
 
-use std::path::PathBuf;
+use std::env;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
 use drivemount_core::manager::ProfileChangeError;
 use drivemount_core::profile::{
-    DriveChoice, Field, FieldError, Problem, Profile, Protocol, SftpAuth, SmbAuth, check_key_file,
-    read_key_head,
+    DriveChoice, Field, FieldError, Persistence, Problem, Profile, Protocol, SftpAuth, SmbAuth,
+    check_key_file, default_image_dir, memory_text, probe_image_dir, read_key_head,
 };
 use drivemount_vfs::{
     ChangedHostKey, ConnectError, DriveLetter, HostKeyDecision, LoginAnswer, Remember, Secret,
@@ -25,9 +26,9 @@ use uuid::Uuid;
 
 use super::errors::{read_only_text, shown_connect_error};
 use super::form::{
-    Base, Checked, KeyChecks, TakeOver, check, fill_from_export_paste, fill_from_paste,
-    fill_from_smb_user, fill_from_unc_paste, form_of, form_taking_over, looks_pasted, new_form,
-    typed_secrets,
+    Base, Checked, Looked, TakeOver, check, fill_from_export_paste, fill_from_paste,
+    fill_from_smb_user, fill_from_unc_paste, form_of, form_taking_over, looks_pasted,
+    needs_loss_acknowledged, new_form, split_size_unit, typed_secrets,
 };
 use super::generated::{
     DialogForm, DialogMarks, DialogView, KeyFileBox, PromptInput, PromptKind, PromptView,
@@ -48,9 +49,11 @@ const ROOM_BELOW: f32 = 96.0;
 /// The dialog, while it is open.
 pub(super) struct Dialog {
     base: Base,
-    keys: KeyChecks,
+    looked: Looked,
     /// Key files that have gone to be looked at.
     asked: Vec<PathBuf>,
+    /// Image folders that have gone to be looked at.
+    asked_folders: Vec<PathBuf>,
     last_host: SharedString,
     last_server: SharedString,
     free_letters: Option<Vec<DriveLetter>>,
@@ -142,8 +145,9 @@ impl Inner {
             last_host: form.host.clone(),
             last_server: form.server.clone(),
             base,
-            keys: KeyChecks::default(),
+            looked: Looked::default(),
             asked: Vec::new(),
+            asked_folders: Vec::new(),
             free_letters: None,
             testing: None,
             test_text: SharedString::new(),
@@ -283,16 +287,35 @@ impl Inner {
         self.form_edited();
     }
 
+    /// A RAM disk's Size box: "4 GB" typed or pasted into it goes into the box and the unit beside it.
+    pub(super) fn size_edited(&self, text: &str) {
+        let Some(window) = self.window.upgrade() else {
+            return;
+        };
+        if self.dialog.borrow().is_none() {
+            return;
+        }
+        if let Some((number, unit)) = split_size_unit(text) {
+            let mut form = window.get_form();
+            form.ram_size = number.into();
+            form.ram_size_unit = unit;
+            window.set_form(form);
+        }
+        self.form_edited();
+    }
+
     /// What the boxes add up to now.
     fn checked(&self, window: &MainWindow) -> Option<Checked> {
-        let dialog = self.dialog.borrow();
-        let dialog = dialog.as_ref()?;
+        let mut dialog = self.dialog.borrow_mut();
+        let dialog = dialog.as_mut()?;
         let list = self.list.borrow();
+        // What is mounted now: an image folder may not be on it (FR-RAM-08).
+        dialog.looked.held = list.live_letters();
         Some(check(
             &window.get_form(),
             &dialog.base,
             list.profiles(),
-            &dialog.keys,
+            &dialog.looked,
         ))
     }
 
@@ -306,7 +329,7 @@ impl Inner {
         };
         let texts = window.global::<Texts>();
         let read_only = self.list.borrow().is_read_only();
-        let to_look_at = {
+        let (to_look_at, folder_to_look_at) = {
             let mut dialog = self.dialog.borrow_mut();
             let Some(dialog) = dialog.as_mut() else {
                 return;
@@ -317,6 +340,14 @@ impl Inner {
                     dialog.asked.push(path.clone());
                     new.push(path.clone());
                 }
+            }
+            let new_folder = checked
+                .pending_folder
+                .as_ref()
+                .filter(|path| !dialog.asked_folders.contains(path))
+                .cloned();
+            if let Some(path) = &new_folder {
+                dialog.asked_folders.push(path.clone());
             }
 
             let form = window.get_form();
@@ -389,14 +420,31 @@ impl Inner {
                 } else {
                     SharedString::new()
                 },
+                memory_text: dialog
+                    .base
+                    .physical_memory
+                    .map(|memory| texts.invoke_ram_memory(memory_text(memory).into()))
+                    .unwrap_or_default(),
+                loss_warning: loss_warning(&texts, &checked),
+                image_folder_placeholder: env::var_os("LOCALAPPDATA")
+                    .map(|base| {
+                        default_image_dir(Path::new(&base), dialog.base.id)
+                            .display()
+                            .to_string()
+                            .into()
+                    })
+                    .unwrap_or_default(),
             });
-            new
+            (new, new_folder)
         };
         if checked.advanced_needs_a_look() {
             window.set_advanced_open(true);
         }
         for path in to_look_at {
             look_at_key_file(path, Arc::clone(&self.mailbox));
+        }
+        if let Some(path) = folder_to_look_at {
+            look_at_image_folder(path, Arc::clone(&self.mailbox));
         }
     }
 
@@ -566,6 +614,17 @@ impl Inner {
     }
 
     pub(super) fn save(&self) {
+        self.save_after(false);
+    }
+
+    /// The user said yes to what the RAM disk can lose (FR-RAM-04).
+    pub(super) fn save_acknowledged(&self) {
+        self.save_after(true);
+    }
+
+    /// Save, once anything that must be asked first has been: taking a drive over (FR-SMB-10), and
+    /// what a RAM disk can lose, unless `acknowledged` (FR-RAM-04).
+    fn save_after(&self, acknowledged: bool) {
         let Some(window) = self.window.upgrade() else {
             return;
         };
@@ -575,13 +634,22 @@ impl Inner {
         if !checked.can_save() || self.list.borrow().is_read_only() {
             return;
         }
-        let taking_over = self
-            .dialog
-            .borrow()
-            .as_ref()
-            .and_then(|dialog| dialog.base.taking_over.clone());
+        let (taking_over, original) = {
+            let dialog = self.dialog.borrow();
+            let Some(dialog) = dialog.as_ref() else {
+                return;
+            };
+            (
+                dialog.base.taking_over.clone(),
+                dialog.base.original.clone(),
+            )
+        };
         if let Some(taking) = taking_over {
             self.ask_to_take_over(&taking, false);
+            return;
+        }
+        if !acknowledged && needs_loss_acknowledged(&checked.profile, original.as_ref()) {
+            self.ask_to_acknowledge_loss(&checked, original.is_none());
             return;
         }
         let secrets = {
@@ -601,6 +669,36 @@ impl Inner {
             profile: Box::new(checked.profile),
             secrets: TypedSecrets(secrets),
         });
+    }
+
+    /// FR-RAM-04: "Create RAM disk R:?" with the warning of the mode chosen, or "Save changes to R:?".
+    fn ask_to_acknowledge_loss(&self, checked: &Checked, is_new: bool) {
+        let Some(window) = self.window.upgrade() else {
+            return;
+        };
+        if self.asking.borrow().is_some() {
+            return;
+        }
+        let texts = window.global::<Texts>();
+        let drive: SharedString = match checked.profile.drive {
+            DriveChoice::Letter(letter) => letter.to_string().into(),
+            DriveChoice::Auto => format!("\"{}\"", checked.profile.name).into(),
+        };
+        let warning = loss_warning(&texts, checked);
+        let (question, yes) = if is_new {
+            (
+                texts.invoke_ram_create_question(drive, warning),
+                texts.invoke_ram_create_yes(),
+            )
+        } else {
+            (
+                texts.invoke_ram_change_question(drive, warning),
+                texts.invoke_ram_change_yes(),
+            )
+        };
+        *self.asking.borrow_mut() = Some(Asking::RamLoss);
+        window.set_question_yes(yes);
+        window.set_question(question);
     }
 
     /// FR-SMB-10: Save removes a drive from Windows, so the user is asked first; and again, with
@@ -724,9 +822,11 @@ impl Inner {
             match result {
                 Ok(()) => {}
                 Err(ProfileChangeError::Invalid(errors)) => {
-                    // A key file may have changed since it was looked at, so it gets another look.
-                    dialog.keys = KeyChecks::default();
+                    // A key file or folder may have changed since it was looked at, so it gets
+                    // another look.
+                    dialog.looked = Looked::default();
                     dialog.asked.clear();
+                    dialog.asked_folders.clear();
                     dialog.refused = errors;
                     dialog.message = texts.invoke_fields_to_correct();
                 }
@@ -786,6 +886,42 @@ impl Inner {
         self.send(UiCommand::PickKeyFile { which, title });
     }
 
+    /// *Browse…* beside the image folder: the folder dialog blocks, so the engine's side shows it.
+    pub(super) fn browse_image_folder(&self) {
+        let Some(window) = self.window.upgrade() else {
+            return;
+        };
+        let start_in = {
+            let form = window.get_form();
+            let typed = form.image_folder.trim();
+            (!typed.is_empty()).then(|| PathBuf::from(typed))
+        };
+        let title = window
+            .global::<Texts>()
+            .invoke_choose_image_folder()
+            .to_string();
+        self.send(UiCommand::PickImageFolder { title, start_in });
+    }
+
+    /// The answer to [`UiCommand::PickImageFolder`]. Nothing if the dialog has gone by now.
+    pub(super) fn image_folder_picked(&self, path: Option<PathBuf>) {
+        let (Some(window), Some(path)) = (self.window.upgrade(), path) else {
+            return;
+        };
+        if self.dialog.borrow().is_none() {
+            return;
+        }
+        let mut form = window.get_form();
+        form.image_folder = path.display().to_string().into();
+        window.set_form(form);
+        // Whatever was found before, the user has just pointed at it again.
+        if let Some(dialog) = self.dialog.borrow_mut().as_mut() {
+            dialog.looked.folders.forget(&path);
+            dialog.asked_folders.retain(|asked| *asked != path);
+        }
+        self.form_edited();
+    }
+
     /// The answer to [`UiCommand::PickKeyFile`]. Nothing if the box has gone by now.
     pub(super) fn key_file_picked(&self, which: KeyFileBox, path: Option<PathBuf>) {
         let (Some(window), Some(path)) = (self.window.upgrade(), path) else {
@@ -813,7 +949,7 @@ impl Inner {
                 window.set_form(form);
                 // Whatever was found before, the user has just pointed at it again.
                 if let Some(dialog) = self.dialog.borrow_mut().as_mut() {
-                    dialog.keys.forget(&path);
+                    dialog.looked.keys.forget(&path);
                     dialog.asked.retain(|asked| *asked != path);
                 }
                 self.form_edited();
@@ -905,7 +1041,13 @@ impl Inner {
                 }
                 Posted::KeyChecked { path, result } => {
                     if let Some(dialog) = self.dialog.borrow_mut().as_mut() {
-                        dialog.keys.answer(path, result);
+                        dialog.looked.keys.answer(path, result);
+                    }
+                    self.refresh_dialog();
+                }
+                Posted::FolderChecked { path, result } => {
+                    if let Some(dialog) = self.dialog.borrow_mut().as_mut() {
+                        dialog.looked.folders.answer(path, result);
                     }
                     self.refresh_dialog();
                 }
@@ -1138,6 +1280,53 @@ fn look_at_key_file(path: PathBuf, mailbox: Arc<Mailbox>) {
     }
 }
 
+/// Making a file in a folder is file system work, and a folder on a network path can take a while
+/// (NFR-PERF-10). Only a folder that passed the other rules comes here, so never one on a DriveMount
+/// drive (FR-RAM-08).
+fn look_at_image_folder(path: PathBuf, mailbox: Arc<Mailbox>) {
+    let looking = thread::Builder::new()
+        .name("drivemount-folder-check".to_owned())
+        .spawn({
+            let path = path.clone();
+            let mailbox = Arc::clone(&mailbox);
+            move || {
+                let result = probe_image_dir(&path);
+                mailbox.post(Posted::FolderChecked { path, result });
+            }
+        });
+    if looking.is_err() {
+        mailbox.post(Posted::FolderChecked {
+            path,
+            result: Err(Problem::FolderNotWritable),
+        });
+    }
+}
+
+/// What a RAM disk in the chosen mode can lose (OD-9, spec §7.2), with the timer when it has a good
+/// one. Nothing for another protocol, or a mode this DriveMount does not have.
+fn loss_warning(texts: &Texts<'_>, checked: &Checked) -> SharedString {
+    let Protocol::Ram(ram) = &checked.profile.protocol else {
+        return SharedString::new();
+    };
+    match ram.persistence {
+        Persistence::None => texts.invoke_ram_loss_none(),
+        Persistence::Snapshot { every_mins } => {
+            let lost = texts.invoke_ram_loss_on_unmount();
+            let timer_is_wrong = checked
+                .errors
+                .iter()
+                .any(|error| error.field == Field::SaveEvery);
+            match every_mins.and_then(|mins| i32::try_from(mins).ok()) {
+                Some(mins) if !timer_is_wrong => {
+                    format!("{lost} {}", texts.invoke_ram_saved_every(mins)).into()
+                }
+                _ => lost,
+            }
+        }
+        Persistence::Continuous { .. } => SharedString::new(),
+    }
+}
+
 fn marks_of(
     checked: &Checked,
     refused: &[FieldError],
@@ -1192,6 +1381,15 @@ fn marks_of(
         gid: text_of(Field::Gid),
         nfs_port: text_of(Field::NfsPort),
         mount_port: text_of(Field::MountPort),
+        size: text_of(Field::Size),
+        size_warning: checked
+            .size_warning
+            .as_ref()
+            .map(|warning| warning.to_string().into())
+            .unwrap_or_default(),
+        persistence: text_of(Field::Persistence),
+        save_every: text_of(Field::SaveEvery),
+        image_folder: text_of(Field::ImageFolder),
     }
 }
 

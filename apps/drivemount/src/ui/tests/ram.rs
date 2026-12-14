@@ -5,7 +5,9 @@
 
 use drivemount_core::config::{Config, Settings};
 use drivemount_core::manager::MountState;
-use drivemount_core::profile::{Persistence, Profile, Protocol, RamProfile, SAVES_RAM_IMAGES};
+use drivemount_core::profile::{
+    DriveChoice, Persistence, Profile, Protocol, RamProfile, SAVES_RAM_IMAGES,
+};
 use drivemount_win::tray::TrayEvent;
 use slint::ComponentHandle;
 use slint::platform::{Key, WindowEvent};
@@ -247,4 +249,89 @@ fn deleting_a_mounted_disk_that_holds_data_says_its_contents_go() {
     );
     fixture.press("Delete");
     assert_eq!(fixture.take_sent(), [UiCommand::Delete(id)]);
+}
+
+/// A RAM disk of 4 GB on R: that saves on unmount and every 30 minutes.
+fn kept_disk(name: &str) -> Profile {
+    let mut disk = Profile::new(name, Protocol::Ram(RamProfile::new(4096)));
+    disk.drive = DriveChoice::Letter(super::letter('R'));
+    let Protocol::Ram(ram) = &mut disk.protocol else {
+        unreachable!()
+    };
+    ram.persistence = Persistence::Snapshot {
+        every_mins: Some(30),
+    };
+    disk
+}
+
+/// FR-RAM-01: the row's tag says what it is and how big.
+#[test]
+fn a_ram_disks_row_says_ram_and_its_size() {
+    let fixture = Fixture::new(vec![kept_disk("Scratch"), ram_disk("Small")]);
+    assert_eq!(fixture.entry(0).protocol, "RAM · 4 GB");
+    assert_eq!(fixture.entry(1).protocol, "RAM · 1 GB");
+}
+
+/// FR-RAM-01, FR-RAM-03, FR-RAM-07: the page shows the disk's own lines, *Used* while it is mounted,
+/// and no connection's.
+#[test]
+fn a_ram_disks_page_shows_its_size_mode_and_folder() {
+    let disk = kept_disk("Scratch");
+    let id = disk.id;
+    let fixture = Fixture::new(vec![disk]);
+    fixture.key(Key::DownArrow);
+    fixture.key(" ");
+    let view = fixture.ui.window().get_page_view();
+    assert!(view.ram);
+    assert_eq!(view.ram_size, "4 GB");
+    assert_eq!(view.ram_used, "", "not mounted");
+    assert_eq!(view.persistence, "Save on unmount and every 30 minutes");
+    assert_eq!(view.last_saved, "Never");
+    assert!(
+        view.image_folder
+            .ends_with(&format!(r"DriveMount\ramdisks\{id}"))
+    );
+    assert!(view.image_folder_is_default);
+    assert!(!view.network_drive);
+    assert!(!view.can_save_now);
+    for gone in ["Host", "User", "Reconnect", "Read-only"] {
+        assert!(fixture.labelled(gone).is_none(), "{gone}");
+    }
+
+    fixture.set_state(id, MountState::Mounted, Some('R'));
+    fixture.ui.set_space(
+        id,
+        super::letter('R'),
+        Some(drivemount_win::drives::Space {
+            total: 4 << 30,
+            free: 2867 << 20,
+        }),
+    );
+    let view = fixture.ui.window().get_page_view();
+    assert_eq!(view.ram_used, "1.2 GB of 4 GB");
+    // Until this DriveMount saves images (M5-08), there is nothing to save now.
+    assert_eq!(view.can_save_now, SAVES_RAM_IMAGES);
+}
+
+/// FR-RAM-03: a disk that keeps nothing has no *Last saved*; one that saves on unmount says so.
+#[test]
+fn the_page_names_each_mode() {
+    let mut on_unmount = ram_disk("On unmount");
+    let Protocol::Ram(ram) = &mut on_unmount.protocol else {
+        unreachable!()
+    };
+    ram.persistence = Persistence::Snapshot { every_mins: None };
+    let fixture = Fixture::new(vec![ram_disk("Nothing"), on_unmount]);
+    fixture.key(Key::DownArrow);
+    fixture.key(" ");
+    let view = fixture.ui.window().get_page_view();
+    assert_eq!(view.persistence, "None");
+    assert_eq!(view.last_saved, "");
+    fixture.key(Key::Escape);
+
+    fixture.key(Key::DownArrow);
+    fixture.key(" ");
+    let view = fixture.ui.window().get_page_view();
+    assert_eq!(view.persistence, "Save on unmount");
+    assert_eq!(view.last_saved, "Never");
 }

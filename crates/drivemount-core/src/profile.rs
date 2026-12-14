@@ -25,9 +25,9 @@ pub use self::validate::{
     check_cache_secs, check_domain, check_drive, check_export, check_host, check_image_dir,
     check_keepalive_secs, check_key_file, check_name, check_nfs_server, check_persistence,
     check_port, check_ram_size, check_remote_path, check_server, check_share, check_smb_user,
-    check_sub_path, check_user, drive_warning, max_ram_mib, parse_cache_secs, parse_drive,
-    parse_id, parse_jump_host, parse_keepalive_secs, parse_nfs_port, parse_port, probe_image_dir,
-    ram_size_warning, read_key_head, size_text, validate_profile,
+    check_sub_path, check_user, drive_warning, max_ram_mib, memory_text, parse_cache_secs,
+    parse_drive, parse_id, parse_jump_host, parse_keepalive_secs, parse_nfs_port, parse_port,
+    probe_image_dir, ram_size_warning, read_key_head, size_text, validate_profile,
 };
 
 /// The SSH port.

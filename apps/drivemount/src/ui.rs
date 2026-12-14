@@ -32,7 +32,7 @@ use drivemount_core::config::{
     Config, ConfigStore, ReadOnlyReason, SettingProblem, Settings, Theme, UnreadableProfile,
 };
 use drivemount_core::manager::{MountEvent, MountState, ProfileChangeError};
-use drivemount_core::profile::{Profile, Protocol};
+use drivemount_core::profile::{Persistence, Profile, Protocol, SAVES_RAM_IMAGES};
 use drivemount_smb::{DriveStatus, OtherDrive};
 use drivemount_vfs::{ConnectError, DriveLetter, HostKeyDecision, MountError, Secret, SecretSlot};
 use drivemount_win::drives::Space;
@@ -52,7 +52,7 @@ use self::list::{
     ProfileItem, SpaceLevel, size_text,
 };
 use self::notices::Notice;
-use self::page::{Details, Login};
+use self::page::{Details, Login, RamLines};
 pub use self::prompts::UiPrompter;
 use self::prompts::{Mailbox, Prompts};
 use self::remembered::{Placement, Remembered};
@@ -163,6 +163,16 @@ pub enum UiCommand {
         /// The file dialog's title.
         title: String,
     },
+    /// Show the folder dialog, off this thread, for [`MainUi::image_folder_picked`] (FR-RAM-08).
+    PickImageFolder {
+        /// The folder dialog's title.
+        title: String,
+        /// The folder in the box, to start in.
+        start_in: Option<PathBuf>,
+    },
+    /// Save a mode 2 RAM disk's image now (FR-RAM-05). The page offers it only once this DriveMount
+    /// saves images (`SAVES_RAM_IMAGES`, M5-08).
+    SaveNow(Uuid),
     /// Open the folder of `known_hosts` with the file selected (spec §7.4.3).
     OpenFileLocation(PathBuf),
     /// Delete a profile. The user has been asked.
@@ -263,6 +273,8 @@ enum Asking {
         /// Whether files are open on it.
         files_open: bool,
     },
+    /// Saving a RAM disk that can lose its contents (FR-RAM-04).
+    RamLoss,
 }
 
 struct Inner {
@@ -565,6 +577,11 @@ impl MainUi {
         self.inner.key_file_picked(which, path);
     }
 
+    /// The answer to [`UiCommand::PickImageFolder`]. `None` if the user cancelled.
+    pub fn image_folder_picked(&self, path: Option<PathBuf>) {
+        self.inner.image_folder_picked(path);
+    }
+
     /// Whether WinFsp can be used. If not, the banner shows, and nothing can start mounting
     /// (FR-APP-06).
     pub fn set_winfsp_ready(&self, ready: bool) {
@@ -725,6 +742,7 @@ fn connect(window: &MainWindow, inner: &Rc<Inner>) {
     window.on_page_take_over(on(Inner::take_over_selected));
     window.on_page_open_drive(on(Inner::open_selected));
     window.on_page_copy_path(on(Inner::copy_path_selected));
+    window.on_page_save_now(on(Inner::save_now_selected));
 
     window.on_settings_back(on(Inner::close_settings));
     window.on_settings_changed(on(Inner::settings_changed));
@@ -761,7 +779,10 @@ fn connect(window: &MainWindow, inner: &Rc<Inner>) {
     let handler = Rc::clone(inner);
     window.on_user_edited(move |text| handler.user_edited(&text));
     let handler = Rc::clone(inner);
+    window.on_size_edited(move |text| handler.size_edited(&text));
+    let handler = Rc::clone(inner);
     window.on_browse_key_file(move |which| handler.browse_key_file(which));
+    window.on_browse_image_folder(on(Inner::browse_image_folder));
     window.on_test_pressed(on(Inner::start_test));
     window.on_cancel_test_pressed(on(Inner::cancel_test));
     window.on_save_pressed(on(Inner::save));
@@ -1295,6 +1316,13 @@ impl Inner {
         }
     }
 
+    /// *Save now* on a RAM disk's page (FR-RAM-05).
+    fn save_now_selected(&self) {
+        if let Some(Body::Profile(row)) = self.selected_item().map(|item| item.body) {
+            self.send(UiCommand::SaveNow(row.id));
+        }
+    }
+
     /// *Copy path* on an external drive's page.
     fn copy_path_selected(&self) {
         if let Some(Body::External(drive)) = self.selected_item().map(|item| item.body) {
@@ -1453,6 +1481,10 @@ impl Inner {
             }
             Some(Asking::TakeOver { files_open }) => {
                 self.save_taking_over(files_open);
+                return;
+            }
+            Some(Asking::RamLoss) => {
+                self.save_acknowledged();
                 return;
             }
             None => None,
@@ -1663,7 +1695,7 @@ fn list_entry(
                 kind: EntryKind::Profile,
                 name: (&row.name).into(),
                 address: (&row.address).into(),
-                protocol: row.tag.into(),
+                protocol: row.tag.as_str().into(),
                 letter: row
                     .letter
                     .map(|letter| letter.to_string())
@@ -1793,6 +1825,9 @@ fn page_view(texts: &Texts<'_>, list: &ListState, item: &Item) -> PageView {
             if let Some(profile) = list.profile(row.id) {
                 let details = Details::of(profile);
                 view.smb = details.smb;
+                if let Some(ram) = &details.ram {
+                    ram_lines(texts, &mut view, ram, row);
+                }
                 if let Some(nfs) = &details.nfs {
                     let port_text = |port: Option<u16>| port.map(|port| port.to_string());
                     view.nfs = true;
@@ -1845,6 +1880,43 @@ fn page_view(texts: &Texts<'_>, list: &ListState, item: &Item) -> PageView {
         }
     }
     view
+}
+
+/// A RAM disk's lines (spec §7.1.1). What it holds is what Windows says of its drive, as on its row:
+/// the size less what is free.
+fn ram_lines(texts: &Texts<'_>, view: &mut PageView, ram: &RamLines, row: &ProfileItem) {
+    let mounted = row.state == MountState::Mounted;
+    view.ram = true;
+    view.ram_size = size_text(ram.size_bytes).into();
+    view.ram_used = row
+        .space
+        .filter(|_| mounted)
+        .map(|space| {
+            texts.invoke_ram_used(
+                size_text(space.total.saturating_sub(space.free)).into(),
+                size_text(space.total).into(),
+            )
+        })
+        .unwrap_or_default();
+    let saves = matches!(ram.persistence, Persistence::Snapshot { .. });
+    view.persistence = match ram.persistence {
+        Persistence::None => texts.invoke_persistence_none(),
+        Persistence::Snapshot { every_mins: None } => texts.invoke_persistence_on_unmount(),
+        Persistence::Snapshot {
+            every_mins: Some(mins),
+        } => texts.invoke_persistence_every(i32::try_from(mins).unwrap_or(i32::MAX)),
+        Persistence::Continuous { .. } => texts.invoke_persistence_continuous(),
+    };
+    // Until M5-08 saves images, none has been made.
+    view.last_saved = if saves {
+        texts.invoke_never_saved()
+    } else {
+        SharedString::new()
+    };
+    view.image_folder = ram.image_folder.as_str().into();
+    view.image_folder_is_default = ram.image_folder_is_default;
+    view.network_drive = ram.network_drive;
+    view.can_save_now = SAVES_RAM_IMAGES && saves && mounted;
 }
 
 /// `\\nas\photos`, cut in the middle when it is long, as its end tells shares apart.

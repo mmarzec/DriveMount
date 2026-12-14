@@ -34,7 +34,7 @@ impl fmt::Display for SizeWarning {
                 f,
                 "More than half of this PC's memory ({}). Other programs may run short, and Windows \
                  may move the disk's contents to the page file.",
-                bytes_text(*physical_memory, Rounding::Nearest)
+                memory_text(*physical_memory)
             ),
         }
     }
@@ -229,6 +229,13 @@ pub fn size_text(mib: u64) -> String {
     bytes_text(mib.saturating_mul(MIB), Rounding::Down)
 }
 
+/// This PC's memory as the form shows it, rounded to the nearest tenth of a GB ("15.9 GB"), as the
+/// warning above half of it says it too.
+#[must_use]
+pub fn memory_text(bytes: u64) -> String {
+    bytes_text(bytes, Rounding::Nearest)
+}
+
 /// What [`Problem::SizeOutOfRange`] says.
 pub(super) fn size_range_text(max_mib: Option<u64>) -> String {
     match max_mib {
@@ -385,6 +392,8 @@ mod tests {
         assert_eq!(size_text(1023), "1023 MB");
         assert_eq!(size_text(1024), "1 GB");
         assert_eq!(size_text(4096 + 512), "4.5 GB");
+        assert_eq!(memory_text(PHYSICAL), "15.9 GB");
+        assert_eq!(memory_text(64 * GIB), "64 GB");
     }
 
     #[test]
