@@ -40,7 +40,8 @@ use windows::Win32::Storage::FileSystem::{
     GetDiskFreeSpaceExW, GetDriveTypeW, GetVolumeInformationW,
 };
 use windows::Win32::System::ProcessStatus::{
-    K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
+    K32GetPerformanceInfo, K32GetProcessMemoryInfo, PERFORMANCE_INFORMATION,
+    PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
 };
 use windows::Win32::System::Threading::GetCurrentProcess;
 use windows::core::PCWSTR;
@@ -230,6 +231,21 @@ fn private_bytes() -> u64 {
     counters.PrivateUsage as u64
 }
 
+/// What the whole system has: the kernel's non-paged pool and the memory still available, in bytes.
+fn system_memory() -> (u64, u64) {
+    let mut info = PERFORMANCE_INFORMATION {
+        cb: u32::try_from(size_of::<PERFORMANCE_INFORMATION>()).unwrap(),
+        ..Default::default()
+    };
+    // SAFETY: `info` outlives the call, and `cb` is its size.
+    unsafe { K32GetPerformanceInfo(&raw mut info, info.cb).ok().unwrap() };
+    let page = info.PageSize as u64;
+    (
+        info.KernelNonpaged as u64 * page,
+        info.PhysicalAvailable as u64 * page,
+    )
+}
+
 /// Plan M5-05: `fsx` 10,000 operations on a RAM drive, as a local disk and as a network drive, with
 /// what each looks like to Windows (FR-RAM-09). The next mount is a new, empty disk (mode *None*).
 async fn fsx_on(network_drive: bool) {
@@ -297,49 +313,79 @@ async fn fsx_on_a_ram_disk_shown_as_a_network_drive_loses_nothing() {
 
 /// Plan M5-05: 100,000 files of 1 KiB in one folder, created through the drive at a steady rate.
 /// M5-01 found `CachedFs`'s name indexes made this quadratic: it never finished.
+///
+/// Twice this test left Windows unstable, before the drive let go of closed files
+/// (`FlushAndPurgeOnCleanup`, spec §5.11). So it watches the kernel: past `KERNEL_GROWTH` more
+/// non-paged pool, or with less than `LOW_MEMORY` left, it stops writing, unmounts and fails. Each
+/// tenth goes to stderr as it ends. `RAM_FILES` sets the number of files, to try a smaller run first.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs WinFsp; takes a minute or two"]
 async fn a_hundred_thousand_small_files_go_into_one_folder_at_a_steady_rate() {
-    const FILES: usize = 100_000;
-    const BATCH: usize = 10_000;
+    const KERNEL_GROWTH: u64 = 512 * MIB;
+    const LOW_MEMORY: u64 = 1024 * MIB;
+    let files = exerciser::from_env("RAM_FILES", 100_000) as usize;
+    let batch = (files / 10).max(1);
     let saved = ram_disk("RAM files M5-05", 512, false);
     let id = saved.id;
     let mut world = world(vec![saved]);
     let letter = world.mounted(id).await;
     let folder = root(letter).join("many");
 
-    let batches = tokio::task::block_in_place(|| {
+    let (pool_before, _) = system_memory();
+    let (batches, stopped) = tokio::task::block_in_place(|| {
         fs::create_dir(&folder).unwrap();
         let data = [0x5A_u8; 1024];
         let mut batches = Vec::new();
-        for batch in 0..FILES / BATCH {
+        for first in (0..files).step_by(batch) {
             let start = Instant::now();
-            for index in batch * BATCH..(batch + 1) * BATCH {
+            for index in first..files.min(first + batch) {
                 fs::write(folder.join(format!("file-{index:06}.txt")), data).unwrap();
             }
-            batches.push(start.elapsed());
+            let took = start.elapsed();
+            batches.push(took);
+            let (pool, available) = system_memory();
+            eprintln!(
+                "{} files, the last {batch} at {:.0}/s; non-paged pool {} MiB, {} MiB available",
+                files.min(first + batch),
+                batch as f64 / took.as_secs_f64(),
+                pool / MIB,
+                available / MIB
+            );
+            if pool > pool_before + KERNEL_GROWTH || available < LOW_MEMORY {
+                return (batches, Some((pool, available)));
+            }
         }
-        batches
+        (batches, None)
     });
+    if let Some((pool, available)) = stopped {
+        world.unmounted(id).await;
+        panic!(
+            "stopped: the kernel's non-paged pool grew from {} to {} MiB, {} MiB available",
+            pool_before / MIB,
+            pool / MIB,
+            available / MIB
+        );
+    }
     let rates: Vec<u64> = batches
         .iter()
-        .map(|took| (BATCH as f64 / took.as_secs_f64()) as u64)
+        .map(|took| (batch as f64 / took.as_secs_f64()) as u64)
         .collect();
-    println!("files a second, by 10,000: {rates:?}");
+    println!("files a second, by {batch}: {rates:?}");
     let (first, last) = (rates[0], rates[rates.len() - 1]);
-    assert!(
-        last * 2 >= first,
-        "the last 10,000 went at {last}/s, the first at {first}/s"
-    );
 
-    tokio::task::block_in_place(|| {
-        assert_eq!(fs::read_dir(&folder).unwrap().count(), FILES);
-        assert_eq!(
-            fs::read(folder.join("FILE-099999.TXT")).unwrap(),
-            [0x5A; 1024]
-        );
+    let (listed, last_file) = tokio::task::block_in_place(|| {
+        (
+            fs::read_dir(&folder).unwrap().count(),
+            fs::read(folder.join(format!("FILE-{:06}.TXT", files - 1))).unwrap(),
+        )
     });
     world.unmounted(id).await;
+    assert!(
+        last * 2 >= first,
+        "the last {batch} went at {last}/s, the first at {first}/s"
+    );
+    assert_eq!(listed, files);
+    assert_eq!(last_file, [0x5A; 1024]);
 }
 
 /// FR-RAM-02 through a drive: Explorer's size and free space are the disk's, and a write past the

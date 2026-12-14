@@ -35,6 +35,7 @@ use winfsp::{FspError, U16CStr};
 use winfsp_sys::{FILE_ACCESS_RIGHTS, FILE_FLAGS_AND_ATTRIBUTES};
 
 use crate::behind::{self, Behind};
+use crate::open::OpenFiles;
 use crate::owed::{Removals, connection_failed, through_outages};
 use crate::status::fail;
 use crate::{attrs, paths, security};
@@ -82,8 +83,9 @@ fn status(status: NTSTATUS) -> FspError {
 /// and a server allows only so many open files. Reading and writing have one each, so that a handle
 /// Windows opened for both still works on a file the server lets this user only read or only write.
 pub(crate) struct OpenFile {
-    /// Where the file is now, following renames through the drive.
-    path: Mutex<RemotePath>,
+    /// Where the file is now, following renames through the drive. Changed only by
+    /// [`OpenFiles::moved`], which keeps it under the right key.
+    pub(crate) path: Mutex<RemotePath>,
     is_dir: bool,
     /// The handle for reads and its read-ahead state. Reads take turns anyway.
     reader: tokio::sync::Mutex<Option<ReadAhead<Stack>>>,
@@ -93,18 +95,35 @@ pub(crate) struct OpenFile {
     /// The handle for writes. Overlapping writes can share it, as can the writes still on their way.
     writer: RwLock<Option<RemoteHandle>>,
     /// The writes on their way, and the attributes Windows was told while they are (spec §5.6).
-    behind: Behind,
+    pub(crate) behind: Behind,
     /// The listing as of the start of an enumeration, so that later pages neither list the directory
     /// again nor see it change.
     listing: DirBuffer,
 }
 
 impl OpenFile {
-    fn path(&self) -> RemotePath {
+    pub(crate) fn path(&self) -> RemotePath {
         self.path
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
+    }
+}
+
+#[cfg(test)]
+impl OpenFile {
+    /// A file open at `path`, with nothing read or written yet. Needs WinFsp, for its listing.
+    pub(crate) fn at(path: &str) -> Arc<Self> {
+        winfsp::winfsp_init().unwrap_or_else(|_| panic!("WinFsp is not installed"));
+        Arc::new(Self {
+            path: Mutex::new(RemotePath::new(path).unwrap_or_else(|_| RemotePath::root())),
+            is_dir: false,
+            reader: tokio::sync::Mutex::new(None),
+            stale: AtomicBool::new(false),
+            writer: RwLock::new(None),
+            behind: Behind::new(None),
+            listing: DirBuffer::new(),
+        })
     }
 }
 
@@ -137,10 +156,9 @@ pub(crate) struct Adapter {
     pub(crate) label: String,
     pub(crate) descriptor: Vec<u8>,
     pub(crate) volume: Mutex<Option<(Instant, FsStats)>>,
-    /// Every open file, so that a change through one handle reaches the others. A handful usually,
-    /// so going through all of them is cheap next to the remote call behind each change. Shared with
-    /// the volume, as WinFsp does not call `Close` for what is still open when a drive stops.
-    pub(crate) open_files: Arc<Mutex<Vec<Arc<OpenFile>>>>,
+    /// Every open file, so that a change through one handle reaches the others. Shared with the
+    /// volume, as WinFsp does not call `Close` for what is still open when a drive stops.
+    pub(crate) open_files: Arc<Mutex<OpenFiles>>,
     /// Files deleted on close whose removal waits for the connection (spec §5.6).
     pub(crate) removals: Arc<Removals>,
 }
@@ -259,7 +277,7 @@ impl Adapter {
         }
     }
 
-    fn open_files(&self) -> MutexGuard<'_, Vec<Arc<OpenFile>>> {
+    fn open_files(&self) -> MutexGuard<'_, OpenFiles> {
         self.open_files
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -282,7 +300,7 @@ impl Adapter {
             behind: Behind::new(told),
             listing: DirBuffer::new(),
         });
-        self.open_files().push(Arc::clone(&file));
+        self.open_files().insert(Arc::clone(&file));
         file
     }
 
@@ -290,12 +308,10 @@ impl Adapter {
     /// other handle that what it told Windows may be. Called however the change ended: a call that
     /// failed may still have reached the server.
     fn contents_changed(&self, path: &RemotePath, by: &Arc<OpenFile>) {
-        for file in self.open_files().iter() {
-            if *file.path.lock().unwrap_or_else(PoisonError::into_inner) == *path {
-                file.stale.store(true, Ordering::Release);
-                if !Arc::ptr_eq(file, by) {
-                    file.behind.forget();
-                }
+        for file in self.open_files().at(path) {
+            file.stale.store(true, Ordering::Release);
+            if !Arc::ptr_eq(file, by) {
+                file.behind.forget();
             }
         }
     }
@@ -305,10 +321,10 @@ impl Adapter {
     async fn settle_path(&self, path: &RemotePath, except: Option<&Arc<OpenFile>>) {
         let writing: Vec<Arc<OpenFile>> = self
             .open_files()
+            .at(path)
             .iter()
             .filter(|file| except.is_none_or(|except| !Arc::ptr_eq(file, except)))
             .filter(|file| file.behind.is_pending())
-            .filter(|file| *file.path.lock().unwrap_or_else(PoisonError::into_inner) == *path)
             .cloned()
             .collect();
         for file in writing {
@@ -316,18 +332,9 @@ impl Adapter {
         }
     }
 
-    /// Open files follow a rename, whether of the file itself or of a directory above it. Those that
-    /// were at the destination no longer know what their name holds.
+    /// Open files follow a rename ([`OpenFiles::moved`]).
     fn moved(&self, from: &RemotePath, to: &RemotePath) {
-        for file in self.open_files().iter() {
-            let mut path = file.path.lock().unwrap_or_else(PoisonError::into_inner);
-            if moved_path(&path, to, to).is_some() {
-                file.behind.forget();
-            }
-            if let Some(moved) = moved_path(&path, from, to) {
-                *path = moved;
-            }
-        }
+        self.open_files().moved(from, to);
     }
 
     /// The handle for writes, opened if this is the first.
@@ -663,7 +670,11 @@ impl Adapter {
 }
 
 /// Where `path` is after `from` moved to `to`, if it was within `from`.
-fn moved_path(path: &RemotePath, from: &RemotePath, to: &RemotePath) -> Option<RemotePath> {
+pub(crate) fn moved_path(
+    path: &RemotePath,
+    from: &RemotePath,
+    to: &RemotePath,
+) -> Option<RemotePath> {
     let rest = path.as_str().strip_prefix(from.as_str())?;
     if rest.is_empty() {
         return Some(to.clone());
@@ -1128,12 +1139,11 @@ impl FileSystemContext for Adapter {
                 open_files
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
-                    .retain(|file| !Arc::ptr_eq(file, &context));
+                    .remove(&context);
             });
             return;
         }
-        self.open_files()
-            .retain(|file| !Arc::ptr_eq(file, &context));
+        self.open_files().remove(&context);
         let closed = self.run("close", async {
             release(&self.fs, &context).await.map_err(fail)
         });

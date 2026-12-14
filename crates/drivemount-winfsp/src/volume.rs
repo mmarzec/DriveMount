@@ -15,7 +15,8 @@ use windows::Win32::Foundation::STATUS_OBJECT_NAME_COLLISION;
 use winfsp::FspError;
 use winfsp::host::{FileSystemHost, FileSystemParams, FineGuard, VolumeParams};
 
-use crate::adapter::{Adapter, Deadline, OpenFile, Stack, close_left_open};
+use crate::adapter::{Adapter, Deadline, Stack, close_left_open};
+use crate::open::OpenFiles;
 use crate::{attrs, security};
 
 /// Volume labels are limited to this many UTF-16 units (spec §5.8).
@@ -49,7 +50,10 @@ pub enum Caching {
     /// A file system as fast as memory that only this drive changes: a RAM disk (spec §5.11). None
     /// of the layers above: names are found by the file system itself
     /// ([`find_name`](drivemount_vfs::RemoteFs::find_name)), reads and writes go straight to it,
-    /// and WinFsp's kernel cache keeps everything (`FileInfoTimeout` = `INFINITE`).
+    /// and WinFsp's kernel cache keeps everything (`FileInfoTimeout` = `INFINITE`) while a file is
+    /// open. When its last handle closes, Windows writes out what it cached and lets the file go
+    /// (`FlushAndPurgeOnCleanup`): otherwise each file written stays open in the kernel until the
+    /// cache drops it, and its unwritten data can outlive the drive (M5-05).
     Local,
 }
 
@@ -89,7 +93,7 @@ pub struct Volume {
     sessions: Arc<SessionFs>,
     runtime: Handle,
     host: Mutex<Option<FileSystemHost<Adapter, FineGuard>>>,
-    open_files: Arc<Mutex<Vec<Arc<OpenFile>>>>,
+    open_files: Arc<Mutex<OpenFiles>>,
 }
 
 impl Volume {
@@ -188,12 +192,11 @@ impl Volume {
     /// Flushes and closes on the server what programs had open as the drive stopped (FR-MNT-10), in
     /// at most one operation timeout. Failures go to the log, as there is nobody left to tell.
     pub async fn close_left_open(&self) {
-        let files = std::mem::take(
-            &mut *self
-                .open_files
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner),
-        );
+        let files = self
+            .open_files
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take_all();
         if timeout(self.config.op_timeout, close_left_open(&self.fs, files))
             .await
             .is_err()
@@ -236,6 +239,7 @@ fn volume_params(config: &VolumeConfig) -> VolumeParams {
         .post_cleanup_when_modified_only(true)
         .pass_query_directory_filename(true)
         .file_info_timeout(file_info_timeout(config.caching))
+        .flush_and_purge_on_cleanup(config.caching == Caching::Local)
         .volume_creation_time(attrs::filetime(Some(SystemTime::now())))
         .volume_serial_number(serial_number(&config.slug))
         .filesystem_name(&config.file_system_name);
