@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! The RAM disk (spec §5.11): [`RamFs`], a [`RemoteFs`](drivemount_vfs::RemoteFs) kept in this
-//! process's memory, with a size limit, copy-on-write pages and [`Snapshot`]s for saving.
+//! process's memory, with a size limit, copy-on-write pages and [`Snapshot`]s for saving, and
+//! [`RamConnector`], which gives a drive the same one for the whole mount.
 //!
 //! ```
 //! # #[tokio::main(flavor = "current_thread")]
@@ -16,6 +17,7 @@
 //! fs.close(handle).await.unwrap();
 //!
 //! let root = RemotePath::root();
+//! assert!(fs.status().borrow().holds_data);
 //! assert_eq!(fs.find_name(&root, "NOTES.TXT").await.unwrap(), Ok(Some("Notes.txt".to_owned())));
 //!
 //! let snapshot = fs.snapshot();
@@ -29,10 +31,12 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+mod connector;
 mod fs;
 mod pages;
 mod snapshot;
 
+pub use connector::RamConnector;
 pub use fs::{ENTRY_COST, RamFs};
 pub use pages::PAGE_SIZE;
 pub use snapshot::{Snapshot, SnapshotEntry};

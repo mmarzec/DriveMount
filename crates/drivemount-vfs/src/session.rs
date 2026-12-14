@@ -14,7 +14,7 @@ use tokio::sync::watch;
 
 use crate::{
     Attr, AttrChanges, AttrTarget, Capabilities, DirEntry, Disposition, FsError, FsResult, FsStats,
-    OpenMode, RemoteFs, RemoteHandle, RemotePath,
+    NameError, OpenMode, RemoteFs, RemoteHandle, RemotePath,
 };
 
 /// The session a call goes to, with the number that tells it from the ones before.
@@ -457,6 +457,18 @@ impl RemoteFs for SessionFs {
 
     fn capabilities(&self) -> Capabilities {
         *lock(&self.capabilities)
+    }
+
+    async fn find_name(
+        &self,
+        dir: &RemotePath,
+        windows_name: &str,
+    ) -> FsResult<Result<Option<String>, NameError>> {
+        self.call(
+            true,
+            |s| async move { s.fs.find_name(dir, windows_name).await },
+        )
+        .await
     }
 }
 

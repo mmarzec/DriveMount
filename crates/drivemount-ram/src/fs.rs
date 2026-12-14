@@ -4,6 +4,8 @@
 
 use std::collections::HashMap;
 use std::hash::{BuildHasher, Hasher};
+use std::ops::{Deref, DerefMut};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::SystemTime;
 
@@ -11,9 +13,10 @@ use async_trait::async_trait;
 use bytes::{Bytes, BytesMut};
 use drivemount_vfs::{
     Access, Attr, AttrChanges, AttrTarget, Capabilities, DirEntry, Disposition, FileKind, FsError,
-    FsResult, FsStats, NameError, NameIndex, OpenMode, RemoteFs, RemoteHandle, RemotePath,
-    Resolved, apply_read_only,
+    FsResult, FsStats, NameError, NameIndex, OpenMode, RamStatus, RemoteFs, RemoteHandle,
+    RemotePath, Resolved, apply_read_only,
 };
+use tokio::sync::watch;
 
 use crate::pages::{Pages, Staged};
 use crate::snapshot::{Snapshot, SnapshotEntry};
@@ -81,8 +84,10 @@ impl Hasher for IdHasher {
 ///   data. A page shared with a snapshot is copied before it changes.
 /// - **A change counter:** [`changes`](Self::changes) goes up with every change, so a save can tell
 ///   whether there is anything new.
-/// - **Windows names:** [`find_name`](Self::find_name) finds a name ignoring case from an index kept
-///   per directory, without listing it.
+/// - **Windows names:** [`find_name`](RemoteFs::find_name) finds a name ignoring case from an index
+///   kept per directory, without listing it.
+/// - **What it holds:** [`status`](Self::status) says whether anything is on it, and changes only
+///   when that does, so following it costs nothing while files are written.
 /// - **One lock** over everything, a reader-writer lock held for one call at most: calls that change
 ///   nothing (reads, `stat`, listings, lookups, snapshots) share it, and the others take it alone.
 ///   A write copies the whole pages it covers before taking the lock, so writers copy in parallel.
@@ -93,6 +98,9 @@ impl Hasher for IdHasher {
 /// size work.
 pub struct RamFs {
     state: RwLock<State>,
+    status: watch::Sender<RamStatus>,
+    /// What `status` last said about holding data, read without its lock by every change.
+    holds_data: AtomicBool,
 }
 
 impl RamFs {
@@ -131,9 +139,19 @@ impl RamFs {
     }
 
     fn with_state(state: State) -> Self {
+        let holds_data = state.used > 0;
         Self {
             state: RwLock::new(state),
+            status: watch::Sender::new(RamStatus { holds_data }),
+            holds_data: AtomicBool::new(holds_data),
         }
+    }
+
+    /// Follows what the disk holds. It changes only when the disk goes from empty to holding
+    /// something or back, not with every write.
+    #[must_use]
+    pub fn status(&self) -> watch::Receiver<RamStatus> {
+        self.status.subscribe()
     }
 
     /// The size limit in bytes.
@@ -166,32 +184,6 @@ impl RamFs {
         self.state().snapshot()
     }
 
-    /// Finds a Windows name in a directory, ignoring case where that is safe (spec §5.6): the exact
-    /// name if there is one, otherwise the one name that differs from it by case alone. `None` if
-    /// no name, or more than one, matches.
-    ///
-    /// # Errors
-    ///
-    /// The outer error is the directory not being one; the inner one is `windows_name` having no
-    /// remote form.
-    pub async fn find_name(
-        &self,
-        dir: &RemotePath,
-        windows_name: &str,
-    ) -> FsResult<Result<Option<String>, NameError>> {
-        let state = self.state();
-        let Body::Dir(dir) = &state.node(state.lookup(dir)?)?.body else {
-            return Err(not_a_directory());
-        };
-        Ok(dir
-            .names
-            .resolve(windows_name)
-            .map(|resolved| match resolved {
-                Resolved::Exact(name) | Resolved::CaseInsensitive(name) => Some(name.to_owned()),
-                Resolved::Ambiguous | Resolved::NotFound => None,
-            }))
-    }
-
     /// The lock shared, for calls that change nothing: they run side by side.
     fn state(&self) -> RwLockReadGuard<'_, State> {
         // A panic while the lock was held is a bug that the crash hook records; the tree is still
@@ -199,9 +191,44 @@ impl RamFs {
         self.state.read().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The lock alone, for calls that change something.
-    fn state_mut(&self) -> RwLockWriteGuard<'_, State> {
-        self.state.write().unwrap_or_else(PoisonError::into_inner)
+    /// The lock alone, for calls that change something. [`status`](Self::status) follows the change
+    /// when the guard goes.
+    fn state_mut(&self) -> Changing<'_> {
+        Changing {
+            state: self.state.write().unwrap_or_else(PoisonError::into_inner),
+            fs: self,
+        }
+    }
+}
+
+/// The lock held for a change, which tells [`RamFs::status`] when the disk has gone from empty to
+/// holding something, or back.
+struct Changing<'a> {
+    state: RwLockWriteGuard<'a, State>,
+    fs: &'a RamFs,
+}
+
+impl Deref for Changing<'_> {
+    type Target = State;
+
+    fn deref(&self) -> &State {
+        &self.state
+    }
+}
+
+impl DerefMut for Changing<'_> {
+    fn deref_mut(&mut self) -> &mut State {
+        &mut self.state
+    }
+}
+
+impl Drop for Changing<'_> {
+    fn drop(&mut self) {
+        let holds_data = self.state.used > 0;
+        // Only this guard writes it, and only while it holds the lock.
+        if self.fs.holds_data.swap(holds_data, Ordering::Relaxed) != holds_data {
+            self.fs.status.send_replace(RamStatus { holds_data });
+        }
     }
 }
 
@@ -857,5 +884,23 @@ impl RemoteFs for RamFs {
             max_read: MAX_IO,
             max_write: MAX_IO,
         }
+    }
+
+    async fn find_name(
+        &self,
+        dir: &RemotePath,
+        windows_name: &str,
+    ) -> FsResult<Result<Option<String>, NameError>> {
+        let state = self.state();
+        let Body::Dir(dir) = &state.node(state.lookup(dir)?)?.body else {
+            return Err(not_a_directory());
+        };
+        Ok(dir
+            .names
+            .resolve(windows_name)
+            .map(|resolved| match resolved {
+                Resolved::Exact(name) | Resolved::CaseInsensitive(name) => Some(name.to_owned()),
+                Resolved::Ambiguous | Resolved::NotFound => None,
+            }))
     }
 }

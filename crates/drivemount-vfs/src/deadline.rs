@@ -12,8 +12,8 @@ use tokio::time::timeout;
 use tracing::{Instrument as _, trace_span};
 
 use crate::{
-    Attr, AttrChanges, AttrTarget, Capabilities, DirEntry, FsError, FsResult, FsStats, OpenMode,
-    RemoteFs, RemoteHandle, RemotePath,
+    Attr, AttrChanges, AttrTarget, Capabilities, DirEntry, FsError, FsResult, FsStats, NameError,
+    OpenMode, RemoteFs, RemoteHandle, RemotePath,
 };
 
 /// A [`RemoteFs`] whose calls give up after `op_timeout` with [`FsError::Timeout`].
@@ -146,5 +146,14 @@ impl<F: RemoteFs> RemoteFs for DeadlineFs<F> {
 
     fn capabilities(&self) -> Capabilities {
         self.inner.capabilities()
+    }
+
+    async fn find_name(
+        &self,
+        dir: &RemotePath,
+        windows_name: &str,
+    ) -> FsResult<Result<Option<String>, NameError>> {
+        self.limit("find_name", self.inner.find_name(dir, windows_name))
+            .await
     }
 }

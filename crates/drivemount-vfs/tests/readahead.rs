@@ -923,3 +923,35 @@ proptest! {
         });
     }
 }
+
+/// A RAM disk's reader (spec §5.11): sequential reads ask for what they need and nothing more.
+#[tokio::test(start_paused = true)]
+async fn a_direct_reader_never_fetches_ahead_and_asks_again_after_a_short_answer() {
+    let server = Server::new(CHUNK);
+    let handle = server.file(4 * CHUNK as usize).await;
+    let reader = ReadAhead::direct(Arc::new(server.clone()), handle);
+    for i in 0..3 {
+        let offset = i * u64::from(CHUNK);
+        let bytes = reader.read(offset, CHUNK).await.unwrap();
+        assert_eq!(&bytes[..], expected(offset as usize, CHUNK as usize));
+        settle().await;
+        assert_eq!(server.take_requests(), [(offset, CHUNK)], "read {i}");
+    }
+
+    // More than a request may hold comes in pieces, and a short answer is asked again.
+    *server.short.lock().unwrap() = Some(1000);
+    let bytes = reader.read(0, 2500).await.unwrap();
+    assert_eq!(&bytes[..], expected(0, 2500));
+    assert_eq!(
+        server.take_requests(),
+        [(0, 2500), (1000, 1500), (2000, 500)]
+    );
+
+    // The end of the file ends the read.
+    *server.short.lock().unwrap() = None;
+    let end = 4 * u64::from(CHUNK);
+    let bytes = reader.read(end - 10, 100).await.unwrap();
+    assert_eq!(bytes.len(), 10);
+    reader.close().await.unwrap();
+    assert_eq!(server.closes.load(Ordering::SeqCst), 1);
+}

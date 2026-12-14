@@ -10,9 +10,12 @@ use std::io;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
+use std::time::Duration;
 
 use drivemount_core::config::Settings;
-use drivemount_core::manager::{MountEvent, MountManager, MountRefused, ProfileChangeError};
+use drivemount_core::manager::{
+    MountEvent, MountManager, MountRefused, MountState, ProfileChangeError,
+};
 use drivemount_vfs::DriveLetter;
 use drivemount_win::drives::is_letter_free;
 use drivemount_win::shell;
@@ -32,6 +35,10 @@ use crate::ui::{
 pub(super) type UiAction = Box<dyn FnOnce(&MainUi) + Send>;
 /// How an action gets there.
 pub(super) type ToUi = Arc<dyn Fn(UiAction) + Send + Sync>;
+
+/// How often the window hears that a RAM disk went from empty to holding data or back, at most:
+/// a program making and removing one file would otherwise send it a message for each.
+const RAM_STATUS_PACE: Duration = Duration::from_millis(100);
 
 /// The tests in progress, by attempt.
 type RunningTests = Mutex<HashMap<u64, AbortHandle>>;
@@ -117,9 +124,13 @@ async fn follow_events(
     manager: MountManager,
     to_ui: ToUi,
 ) {
+    let mut ram = HashMap::new();
     loop {
         match events.recv().await {
-            Ok(event) => to_ui(Box::new(move |ui| ui.apply_event(&event))),
+            Ok(event) => {
+                follow_ram(&manager, &to_ui, &mut ram, &event);
+                to_ui(Box::new(move |ui| ui.apply_event(&event)));
+            }
             Err(RecvError::Lagged(missed)) => {
                 warn!(
                     missed,
@@ -129,6 +140,9 @@ async fn follow_events(
                 let profiles = config.profiles.iter();
                 let latest: Vec<MountEvent> =
                     profiles.filter_map(|p| manager.status(p.id)).collect();
+                for event in &latest {
+                    follow_ram(&manager, &to_ui, &mut ram, event);
+                }
                 to_ui(Box::new(move |ui| {
                     for event in &latest {
                         ui.apply_event(event);
@@ -136,6 +150,53 @@ async fn follow_events(
                 }));
             }
             Err(RecvError::Closed) => return,
+        }
+    }
+}
+
+/// Tells the window what each mounted RAM disk holds, for the questions of spec §7.4.4
+/// (FR-RAM-04): from when it is mounted until it is not. `following` has a task per disk.
+fn follow_ram(
+    manager: &MountManager,
+    to_ui: &ToUi,
+    following: &mut HashMap<Uuid, AbortHandle>,
+    event: &MountEvent,
+) {
+    let id = event.id;
+    match event.state {
+        MountState::Mounted => {
+            if following.get(&id).is_some_and(|task| !task.is_finished()) {
+                return;
+            }
+            let Some(mut status) = manager.ram_status(id) else {
+                return;
+            };
+            let to_ui = Arc::clone(to_ui);
+            let task = tokio::spawn(async move {
+                let mut told = None;
+                loop {
+                    let holds_data = status.borrow_and_update().holds_data;
+                    if told != Some(holds_data) {
+                        told = Some(holds_data);
+                        to_ui(Box::new(move |ui| ui.set_ram_holds_data(id, holds_data)));
+                        // Whatever changed meanwhile is read after the pause.
+                        tokio::time::sleep(RAM_STATUS_PACE).await;
+                        continue;
+                    }
+                    // The disk is gone.
+                    if status.changed().await.is_err() {
+                        return;
+                    }
+                }
+            });
+            following.insert(id, task.abort_handle());
+        }
+        // Still the same drive.
+        MountState::Unmounting | MountState::Reconnecting => {}
+        MountState::Disconnected | MountState::Connecting | MountState::Error(_) => {
+            if let Some(task) = following.remove(&id) {
+                task.abort();
+            }
         }
     }
 }

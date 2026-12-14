@@ -39,7 +39,7 @@ pub use error::{
 };
 #[cfg(feature = "testing")]
 pub use memfs::MemFs;
-pub use mount::{DriveLetter, Health, MountBackend};
+pub use mount::{DriveLetter, Health, MountBackend, RamStatus};
 pub use names::{
     NameError, NameIndex, Resolved, remote_to_windows, resolve_name, windows_to_remote,
 };

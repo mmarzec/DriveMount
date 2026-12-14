@@ -21,8 +21,13 @@ use crate::{attrs, security};
 /// Volume labels are limited to this many UTF-16 units (spec §5.8).
 const MAX_LABEL: usize = 32;
 
-/// What Windows caches for: short, and never for ever (spec §5.6, spike M0-1).
+/// What Windows caches a server's file details for: short, and never for ever (spec §5.6, spike
+/// M0-1).
 const FILE_INFO_TIMEOUT_MS: u32 = 1000;
+
+/// `INFINITE`: WinFsp's kernel cache keeps everything, for a file system only the drive changes
+/// (spec §5.11).
+const FOREVER: u32 = u32::MAX;
 
 const SECTOR_SIZE: u16 = 4096;
 const SECTORS_PER_ALLOCATION_UNIT: u16 = 1;
@@ -31,26 +36,49 @@ const _: () =
 
 const MAX_COMPONENT_LENGTH: u16 = 255;
 
+/// How a drive keeps what it has read, which depends on who else changes the file system.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Caching {
+    /// A server, which other clients change too (spec §5.6): attributes, listings and names are
+    /// kept for `ttl` (`CachedFs`), reads fetch ahead, writes go on behind the program, and Windows
+    /// keeps file details for a second.
+    Server {
+        /// How long attributes and listings are remembered (`cache_ttl_secs`).
+        ttl: Duration,
+    },
+    /// A file system as fast as memory that only this drive changes: a RAM disk (spec §5.11). None
+    /// of the layers above: names are found by the file system itself
+    /// ([`find_name`](drivemount_vfs::RemoteFs::find_name)), reads and writes go straight to it,
+    /// and WinFsp's kernel cache keeps everything (`FileInfoTimeout` = `INFINITE`).
+    Local,
+}
+
 /// What a drive looks like and how it behaves.
 #[derive(Debug, Clone)]
 pub struct VolumeConfig {
-    /// The last part of the volume prefix `\drivemount\<slug>`, which makes this a network drive.
+    /// Names the drive: the last part of the volume prefix `\drivemount\<slug>` of a network
+    /// drive, and its volume serial number.
     pub slug: String,
+    /// A network drive, with the prefix `\drivemount\<slug>` and its name in `_LabelFromReg`
+    /// (FR-MNT-05). Otherwise a local disk, with no prefix, which WinFsp puts on its letter with
+    /// `DefineDosDevice` and Explorer names by its label (FR-RAM-09).
+    pub network_drive: bool,
     /// The volume label, cut to fit. Usually the profile's name.
     pub label: String,
-    /// The file system's name, `DM-SFTP` or `DM-NFS`.
+    /// The file system's name, `DM-SFTP`, `DM-NFS` or `DM-RAM`.
     pub file_system_name: String,
     /// The limit for each callback, and for each remote call within it (`op_timeout_secs`).
     pub op_timeout: Duration,
-    /// How long attributes and listings are remembered (`cache_ttl_secs`).
-    pub cache_ttl: Duration,
+    /// What is kept, and where.
+    pub caching: Caching,
     /// Dispatcher threads. 0 is WinFsp's default.
     pub threads: u32,
     /// Refuse every change with "media is write protected" (FR-MNT-07).
     pub read_only: bool,
 }
 
-/// A [`RemoteFs`] shown as a drive, through `CachedFs<DeadlineFs<SessionFs>>`.
+/// A [`RemoteFs`] shown as a drive, through `CachedFs<DeadlineFs<SessionFs>>`, or for
+/// [`Caching::Local`] through `DeadlineFs<SessionFs>` alone.
 ///
 /// This is only the drive: [`WinFspBackend`](crate::WinFspBackend) adds connecting, reconnecting and
 /// Explorer. A new session goes in through [`sessions`](Self::sessions), and the drive carries on.
@@ -71,7 +99,10 @@ impl Volume {
     pub fn new(fs: Arc<dyn RemoteFs>, config: VolumeConfig, runtime: Handle) -> Self {
         let sessions = Arc::new(SessionFs::new(fs));
         let deadline = Arc::new(DeadlineFs::new(Arc::clone(&sessions), config.op_timeout));
-        let fs = Arc::new(CachedFs::new(Arc::clone(&deadline), config.cache_ttl));
+        let fs: Arc<Stack> = match config.caching {
+            Caching::Server { ttl } => Arc::new(CachedFs::new(Arc::clone(&deadline), ttl)),
+            Caching::Local => Arc::clone(&deadline) as Arc<Stack>,
+        };
         Self {
             config,
             fs,
@@ -121,6 +152,7 @@ impl Volume {
             sessions: Arc::clone(&self.sessions),
             op_timeout: self.config.op_timeout,
             read_only: self.config.read_only,
+            local: self.config.caching == Caching::Local,
             runtime: self.runtime.clone(),
             label: fit_label(&self.config.label),
             descriptor: security::current_user_descriptor().map_err(other("security"))?,
@@ -203,12 +235,24 @@ fn volume_params(config: &VolumeConfig) -> VolumeParams {
         .read_only_volume(config.read_only)
         .post_cleanup_when_modified_only(true)
         .pass_query_directory_filename(true)
-        .file_info_timeout(FILE_INFO_TIMEOUT_MS)
+        .file_info_timeout(file_info_timeout(config.caching))
         .volume_creation_time(attrs::filetime(Some(SystemTime::now())))
         .volume_serial_number(serial_number(&config.slug))
-        .filesystem_name(&config.file_system_name)
-        .prefix(format!(r"\drivemount\{}", config.slug));
+        .filesystem_name(&config.file_system_name);
+    if config.network_drive {
+        params.prefix(format!(r"\drivemount\{}", config.slug));
+    }
     params
+}
+
+/// How long Windows keeps file details: a second for a server, which others change too (spec
+/// §5.6); for ever for a RAM disk, which only the drive changes, so that random I/O stays in the
+/// kernel (spec §5.11, spike M5-01: 6× faster).
+const fn file_info_timeout(caching: Caching) -> u32 {
+    match caching {
+        Caching::Server { .. } => FILE_INFO_TIMEOUT_MS,
+        Caching::Local => FOREVER,
+    }
 }
 
 /// A serial number that stays the same from one mount to the next (spec §5.8).
@@ -254,6 +298,15 @@ mod tests {
         // 😀 takes two UTF-16 units, and would end on unit 33.
         let label = format!("{}😀", "x".repeat(31));
         assert_eq!(fit_label(&label), "x".repeat(31));
+    }
+
+    #[test]
+    fn only_a_local_file_system_is_cached_by_windows_for_ever() {
+        let server = Caching::Server {
+            ttl: Duration::from_secs(5),
+        };
+        assert_eq!(file_info_timeout(server), 1000);
+        assert_eq!(file_info_timeout(Caching::Local), u32::MAX);
     }
 
     #[test]

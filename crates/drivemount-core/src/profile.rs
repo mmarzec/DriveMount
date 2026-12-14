@@ -411,6 +411,20 @@ pub enum Persistence {
     },
 }
 
+/// Whether this DriveMount writes RAM disk images. Until M5-07 and M5-08 it does not, so a mode 2
+/// disk loses its contents at unmount as a mode *None* one does, and is warned about as one.
+pub const SAVES_RAM_IMAGES: bool = false;
+
+impl Persistence {
+    /// Whether unmounting a disk in this mode loses what it holds, which the questions of spec
+    /// §7.4.4 warn about (FR-RAM-04): mode *None* always, and the others while this DriveMount
+    /// cannot save them ([`SAVES_RAM_IMAGES`]).
+    #[must_use]
+    pub const fn loses_contents(&self) -> bool {
+        matches!(self, Self::None) || !SAVES_RAM_IMAGES
+    }
+}
+
 /// Which letter a profile mounts on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DriveChoice {

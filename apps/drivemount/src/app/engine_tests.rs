@@ -16,9 +16,10 @@ use std::time::{Duration, Instant};
 
 use drivemount_core::config::{Config, ConfigStore, Settings};
 use drivemount_core::manager::{BackendFactory, DriveLetters, ManagerParts, MountState};
+use drivemount_core::profile::RamProfile;
 use drivemount_core::profile::{Profile, Protocol, SftpAuth, SftpProfile};
 use drivemount_vfs::{
-    ConnectError, Health, MemorySecretStore, MountBackend, MountError, Prompter, Secret,
+    ConnectError, Health, MemorySecretStore, MountBackend, MountError, Prompter, RamStatus, Secret,
     SecretSlot, async_trait,
 };
 use i_slint_backend_testing::{AccessibleRole, ElementQuery};
@@ -49,6 +50,8 @@ struct Script {
     tests_hang: AtomicBool,
     tests_started: AtomicUsize,
     tests_dropped: AtomicUsize,
+    /// What a pretend RAM disk holds.
+    ram: watch::Sender<RamStatus>,
 }
 
 struct CountsDrop(Arc<Script>);
@@ -63,8 +66,9 @@ struct PretendFactory(Arc<Script>);
 
 #[async_trait]
 impl BackendFactory for PretendFactory {
-    fn create(&self, _: &Profile, _: &Settings) -> Result<Box<dyn MountBackend>, MountError> {
-        Ok(Box::new(PretendDrive(watch::channel(Health::Ok).0)))
+    fn create(&self, profile: &Profile, _: &Settings) -> Result<Box<dyn MountBackend>, MountError> {
+        let ram = matches!(profile.protocol, Protocol::Ram(_)).then(|| self.0.ram.subscribe());
+        Ok(Box::new(PretendDrive(watch::channel(Health::Ok).0, ram)))
     }
 
     async fn test(
@@ -83,7 +87,7 @@ impl BackendFactory for PretendFactory {
     }
 }
 
-struct PretendDrive(watch::Sender<Health>);
+struct PretendDrive(watch::Sender<Health>, Option<watch::Receiver<RamStatus>>);
 
 #[async_trait]
 impl MountBackend for PretendDrive {
@@ -102,6 +106,10 @@ impl MountBackend for PretendDrive {
 
     fn health(&self) -> watch::Receiver<Health> {
         self.0.subscribe()
+    }
+
+    fn ram_status(&self) -> Option<watch::Receiver<RamStatus>> {
+        self.1.clone()
     }
 }
 
@@ -725,4 +733,46 @@ fn the_licence_file_that_is_not_there_says_so() {
         "{}",
         fixture.failure()
     );
+}
+
+/// FR-RAM-04 from the drive to the question: what a mounted RAM disk holds reaches the window
+/// through the manager and the engine, and decides whether its Unmount asks first.
+#[test]
+fn what_a_ram_disk_holds_decides_whether_unmounting_it_asks() {
+    let saved = Profile::new("Scratch", Protocol::Ram(RamProfile::new(64)));
+    let id = saved.id;
+    let fixture = fixture(vec![saved]);
+    let question = |f: &Fixture| f.ui.window().get_question().to_string();
+
+    fixture.send(UiCommand::Mount(id));
+    fixture.until("mounted", |f| f.is_mounted(0));
+    fixture
+        .script
+        .ram
+        .send_replace(RamStatus { holds_data: true });
+    // The engine's word arrives in its own time: pressing again until the question comes.
+    fixture.until("the question", |f| {
+        f.ui.window().invoke_row_primary(0);
+        !question(f).is_empty()
+    });
+    assert_eq!(
+        question(&fixture),
+        "The contents of Z: will be lost. Unmount anyway?"
+    );
+    fixture.ui.window().invoke_question_answered(false);
+
+    // Emptied: Unmount goes at once.
+    fixture
+        .script
+        .ram
+        .send_replace(RamStatus { holds_data: false });
+    fixture.until("unmounted without asking", |f| {
+        if f.is_mounted(0) {
+            f.ui.window().invoke_row_primary(0);
+            if !question(f).is_empty() {
+                f.ui.window().invoke_question_answered(false);
+            }
+        }
+        !f.is_mounted(0)
+    });
 }

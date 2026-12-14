@@ -64,6 +64,17 @@ pub enum Resolved<'a> {
     NotFound,
 }
 
+/// The remote name a lookup found: one that matches exactly or by case alone. Several matching, or
+/// none, is `None`, as choosing one could open the wrong file.
+pub(crate) fn found_name(
+    resolved: Result<Resolved<'_>, NameError>,
+) -> Result<Option<String>, NameError> {
+    Ok(match resolved? {
+        Resolved::Exact(name) | Resolved::CaseInsensitive(name) => Some(name.to_owned()),
+        Resolved::Ambiguous | Resolved::NotFound => None,
+    })
+}
+
 /// The name Windows shows for a remote name. Every result is valid on Windows, except that an
 /// empty name stays empty.
 #[must_use]

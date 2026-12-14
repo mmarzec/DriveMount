@@ -312,6 +312,38 @@ export global Texts {
     public pure function delete-yes() -> string {
         return @tr("Delete");
     }
+    // A RAM disk keeps no password (FR-RAM-01); one mounted in a mode that keeps nothing loses what
+    // it holds (spec 7.4.4).
+    public pure function delete-ram-question(name: string) -> string {
+        return @tr("Delete \"{}\"?", name);
+    }
+    public pure function delete-ram-mounted-question(name: string) -> string {
+        return @tr("Unmount and delete \"{}\"?", name);
+    }
+    public pure function delete-contents-lost() -> string {
+        return @tr("Its contents will be lost.");
+    }
+
+    // Unmounting RAM disks that keep nothing (FR-RAM-04, spec 7.4.4). `letters` is a list made with
+    // list-and: "R:", "R: and S:", "R:, S: and T:".
+    public pure function contents-lost(letters: string) -> string {
+        return @tr("The contents of {} will be lost.", letters);
+    }
+    public pure function list-and(first: string, last: string) -> string {
+        return @tr("{} and {}", first, last);
+    }
+    public pure function unmount-losing-question(letter: string) -> string {
+        return @tr("The contents of {} will be lost. Unmount anyway?", letter);
+    }
+    public pure function unmount-losing-yes() -> string {
+        return @tr("Unmount");
+    }
+    public pure function unmount-all-question(drives: int) -> string {
+        return @tr("Unmount {n} drive?" | "Unmount {n} drives?" % drives);
+    }
+    public pure function unmount-all-yes() -> string {
+        return @tr("Unmount all");
+    }
 
     // Quitting with drives up (FR-APP-04).
     public pure function quit-question(drives: int) -> string {

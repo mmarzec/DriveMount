@@ -9,12 +9,14 @@ use std::time::Duration;
 use async_trait::async_trait;
 use bytes::Bytes;
 
+use crate::names::found_name;
 use crate::{
     Attr, AttrChanges, AttrTarget, Capabilities, ConnectError, DirEntry, FsResult, FsStats,
-    OpenMode, Prompter, RemoteHandle, RemotePath,
+    NameError, OpenMode, Prompter, RemoteHandle, RemotePath, resolve_name,
 };
 
-/// Async file system operations on one remote session. Implemented by `drivemount-sftp` and `drivemount-nfs`, and
+/// Async file system operations on one remote session. Implemented by `drivemount-sftp`, `drivemount-nfs` and
+/// `drivemount-ram`, and
 /// wrapped by the caching and deadline layers.
 ///
 /// Calls can overlap, including several on one handle. Names and paths are the server's own, before
@@ -83,6 +85,28 @@ pub trait RemoteFs: Send + Sync + 'static {
 
     /// What this session can do. Fixed for the life of the session.
     fn capabilities(&self) -> Capabilities;
+
+    /// The name in `dir` that a Windows name means, ignoring case where that is safe
+    /// ([`resolve_name`], spec §5.6): the exact name if there is one, otherwise the one name that
+    /// differs from it by case alone. `None` if no name, or more than one, matches.
+    ///
+    /// The default lists the directory. A file system that keeps its own index of names answers
+    /// from it ([`CachedFs`](crate::CachedFs) for a server, `RamFs` for a RAM disk), so that
+    /// filling a folder does not list it once per new file (NFR-PERF-07).
+    ///
+    /// # Errors
+    ///
+    /// The outer error is the directory not being one, or listing it failing; the inner one is
+    /// `windows_name` having no remote form.
+    async fn find_name(
+        &self,
+        dir: &RemotePath,
+        windows_name: &str,
+    ) -> FsResult<Result<Option<String>, NameError>> {
+        let entries = self.read_dir(dir).await?;
+        let names = entries.iter().map(|entry| entry.name.as_str());
+        Ok(found_name(resolve_name(windows_name, names)))
+    }
 }
 
 /// A shared file system is a file system, so the wrappers can sit on top of `Arc<dyn RemoteFs>`, which
@@ -152,6 +176,14 @@ impl<F: RemoteFs + ?Sized> RemoteFs for Arc<F> {
 
     fn capabilities(&self) -> Capabilities {
         (**self).capabilities()
+    }
+
+    async fn find_name(
+        &self,
+        dir: &RemotePath,
+        windows_name: &str,
+    ) -> FsResult<Result<Option<String>, NameError>> {
+        (**self).find_name(dir, windows_name).await
     }
 }
 

@@ -103,6 +103,7 @@ async fn run_cases<F: RemoteFs + ?Sized>(fs: &F, scratch: &RemotePath) {
         remove_file,
         read_dir,
         names,
+        find_name,
         set_times,
         set_times_by_handle,
         set_nothing,
@@ -913,6 +914,54 @@ async fn names<F: RemoteFs + ?Sized>(c: &Case<'_, F>) {
     }
     expected.sort();
     assert_eq!(c.listing(&c.dir).await, expected);
+}
+
+/// Windows names found ignoring case where that is safe (spec §5.6), however the backend finds them,
+/// and kept up to date by its own changes.
+async fn find_name<F: RemoteFs + ?Sized>(c: &Case<'_, F>) {
+    let find = async |dir: &RemotePath, name: &str| {
+        c.fs.find_name(dir, name)
+            .await
+            .expect("find_name")
+            .expect("a Windows name")
+    };
+    c.file("Notes.txt", b"").await;
+    c.file("Case", b"").await;
+    c.file("case", b"").await;
+    c.file("co:lon", b"").await;
+    let dir = &c.dir;
+    assert_eq!(find(dir, "Notes.txt").await.as_deref(), Some("Notes.txt"));
+    assert_eq!(find(dir, "NOTES.TXT").await.as_deref(), Some("Notes.txt"));
+    assert_eq!(
+        find(dir, "case").await.as_deref(),
+        Some("case"),
+        "exact first"
+    );
+    assert_eq!(find(dir, "CASE").await, None, "two differ by case alone");
+    assert_eq!(find(dir, "co\u{f03a}lon").await.as_deref(), Some("co:lon"));
+    assert_eq!(find(dir, "missing").await, None);
+
+    c.file("New", b"").await;
+    assert_eq!(find(dir, "new").await.as_deref(), Some("New"), "a new name");
+    c.fs.rename(&c.path("New"), &c.path("Renamed"), false)
+        .await
+        .expect("rename");
+    assert_eq!(find(dir, "new").await, None, "renamed away");
+    assert_eq!(find(dir, "RENAMED").await.as_deref(), Some("Renamed"));
+    c.fs.remove_file(&c.path("Renamed")).await.expect("remove");
+    assert_eq!(find(dir, "renamed").await, None, "removed");
+
+    let sub = c.dir("Sub").await;
+    c.file("Sub/Deep", b"").await;
+    assert_eq!(find(&sub, "DEEP").await.as_deref(), Some("Deep"));
+    assert!(
+        is_missing(&c.fs.find_name(&c.path("none"), "x").await),
+        "a missing directory"
+    );
+    assert!(
+        c.fs.find_name(&c.path("Notes.txt"), "x").await.is_err(),
+        "a file is no directory"
+    );
 }
 
 /// The change to the two times alone.

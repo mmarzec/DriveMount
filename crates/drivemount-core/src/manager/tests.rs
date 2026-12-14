@@ -13,8 +13,8 @@ use std::time::{Duration, Instant};
 
 use drivemount_vfs::{
     ConnectError, DriveLetter, Health, HostKeyDecision, HostKeyRequest, KbdIntRequest, LoginAnswer,
-    LoginRequest, MemorySecretStore, MountBackend, MountError, Prompter, Remember, Secret,
-    SecretRequest, SecretSlot, SecretStore, async_trait,
+    LoginRequest, MemorySecretStore, MountBackend, MountError, Prompter, RamStatus, Remember,
+    Secret, SecretRequest, SecretSlot, SecretStore, async_trait,
 };
 use tempfile::TempDir;
 use tokio::sync::{Notify, broadcast, watch};
@@ -80,6 +80,8 @@ struct Mock {
     forced_unmounts: AtomicUsize,
     /// What `MountBackend::reconnects_itself` says.
     reconnects_itself: AtomicBool,
+    /// What `MountBackend::ram_status` follows, for a backend that is a RAM disk.
+    ram: Option<watch::Sender<RamStatus>>,
 }
 
 impl Default for Mock {
@@ -108,6 +110,7 @@ impl Default for Mock {
             files_open: AtomicBool::new(false),
             forced_unmounts: AtomicUsize::default(),
             reconnects_itself: AtomicBool::new(false),
+            ram: None,
         }
     }
 }
@@ -222,6 +225,10 @@ impl MountBackend for MockBackend {
 
     fn reconnects_itself(&self) -> bool {
         self.0.reconnects_itself.load(Ordering::SeqCst)
+    }
+
+    fn ram_status(&self) -> Option<watch::Receiver<RamStatus>> {
+        self.0.ram.as_ref().map(watch::Sender::subscribe)
     }
 
     async fn reconnect(&self, prompter: &dyn Prompter) -> Result<(), MountError> {
@@ -468,8 +475,12 @@ fn world(profiles: Vec<Profile>) -> World {
 }
 
 fn world_from(folder: TempDir) -> World {
+    world_from_with(folder, Mock::default())
+}
+
+fn world_from_with(folder: TempDir, mock: Mock) -> World {
     let store = ConfigStore::open(path_in(&folder));
-    let mock = Arc::new(Mock::default());
+    let mock = Arc::new(mock);
     let secrets = Arc::new(Secrets::default());
     let letters = Arc::new(Letters::default());
     let ram = Arc::new(Ram::default());
@@ -3222,4 +3233,46 @@ async fn mount_on_start_mounts_those_profiles_in_parallel() {
         assert_eq!(world.state(*id), MountState::Connecting, "all at once");
     }
     assert_eq!(world.state(left_alone), MountState::Disconnected);
+}
+
+/// FR-RAM-04: whoever hears that a RAM disk is mounted can follow what it holds, until it is gone.
+#[tokio::test]
+async fn a_mounted_ram_disk_says_what_it_holds_until_it_is_unmounted() {
+    let profile = a_ram_disk("Scratch", 4096);
+    let id = profile.id;
+    let world = world(vec![profile.clone()]);
+    let folder = world.folder;
+    let ram = watch::Sender::new(RamStatus::default());
+    let mut world = world_from_with(
+        folder,
+        Mock {
+            ram: Some(ram.clone()),
+            ..Mock::default()
+        },
+    );
+    assert!(world.manager.ram_status(id).is_none(), "not mounted");
+
+    world.mounted(id).await;
+    let mut status = world.manager.ram_status(id).expect("mounted");
+    assert!(!status.borrow_and_update().holds_data);
+    ram.send_replace(RamStatus { holds_data: true });
+    assert!(status.has_changed().unwrap());
+    assert!(status.borrow().holds_data);
+
+    world.manager.unmount(id).await;
+    assert_eq!(world.next_state().await, MountState::Unmounting);
+    assert_eq!(world.next_state().await, MountState::Disconnected);
+    assert!(
+        world.manager.ram_status(id).is_none(),
+        "gone with the drive"
+    );
+}
+
+#[tokio::test]
+async fn other_drives_have_no_ram_status() {
+    let profile = named("Production");
+    let id = profile.id;
+    let mut world = world(vec![profile]);
+    world.mounted(id).await;
+    assert!(world.manager.ram_status(id).is_none());
 }

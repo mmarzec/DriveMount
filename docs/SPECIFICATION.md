@@ -452,9 +452,10 @@ pub trait RemoteFs: Send + Sync + 'static {
     async fn rename(&self, from: &RemotePath, to: &RemotePath, replace: bool) -> FsResult<()>;
     async fn statfs(&self) -> FsResult<FsStats>;
     fn capabilities(&self) -> Capabilities;   // posix_rename, fsync, statvfs, max_read, max_write
-    // M5-05: the name a Windows name means in `dir`, ignoring case as §5.6 does. The default lists
-    // the directory; RamFs answers from its own index, so a RAM drive needs no CachedFs (§5.11).
-    async fn find_name(&self, dir: &RemotePath, windows_name: &str) -> FsResult<Option<String>>;
+    // M5-05: the name a Windows name means in `dir`, ignoring case as §5.6 does; the inner error is a
+    // name with no remote form. The default lists the directory; CachedFs and RamFs answer from
+    // their own indexes, so a RAM drive needs no CachedFs (§5.11).
+    async fn find_name(&self, dir: &RemotePath, windows_name: &str) -> FsResult<Result<Option<String>, NameError>>;
 }
 
 /// Creates (and re-creates on reconnect) a RemoteFs session for one profile.
@@ -474,7 +475,7 @@ pub trait MountBackend: Send + Sync + 'static {
     async fn unmount(&self) -> Result<(), MountError>;   // may refuse with FilesOpen (SMB, FR-SMB-04) or SaveFailed (RAM, FR-RAM-06)
     async fn unmount_forced(&self) -> Result<(), MountError>;   // never refuses; default: unmount. RAM: still saves, and a failed save keeps the previous image
     async fn save_now(&self) -> Result<SystemTime, MountError>;   // M5-08, RAM mode 2: Save now and the timer; default: NotSupported
-    fn ram_status(&self) -> Option<watch::Receiver<RamStatus>>;   // M5-05: size, used, loading or saving progress, last saved; default: None
+    fn ram_status(&self) -> Option<watch::Receiver<RamStatus>>;   // M5-05: whether it holds data; M5-07/08 add loading or saving progress and the last save; default: None
     async fn reconnect(&self, prompter: &dyn Prompter) -> Result<(), MountError>;   // same drive, new session
     fn health(&self) -> watch::Receiver<Health>;   // Ok | Lost(reason): Lost once per loss, until a reconnect works
     fn reconnects_itself(&self) -> bool;   // Windows reconnects it (SMB); default: false
@@ -690,7 +691,7 @@ Confirmed by spike M0-1 (`docs/spikes/m0-1-winfsp.md`): unelevated network-mode 
 
 | WinFsp callback | RemoteFs call(s) |
 |---|---|
-| `GetVolumeInfo` | `statfs` (cached 30 s) |
+| `GetVolumeInfo` | `statfs` (cached 30 s; a RAM disk's is asked each time, as it costs nothing) |
 | `GetSecurityByName` | `stat` (cached), fixed security descriptor |
 | `Create` | `open(create, exclusive)` or `mkdir`, after looking for the name in any case |
 | `Open` | `stat`; the remote handles are opened on first read and on first write |
@@ -816,7 +817,7 @@ Spike M5-01 (`docs/spikes/m5-01-ram.md`) measured the choices below; [ADR-0006](
 - **One lock** over the whole tree, a reader-writer lock: calls that change nothing (reads, `stat`, listings, name lookups, snapshots) share it, the others take it alone. Per-file locks were no faster behind WinFsp's 8 dispatcher threads (M5-01 §3): the time goes to the trips between kernel and user mode. Sharing it among readers is M5-03's: in process, 8 threads reading 4 KiB at random went from 0.45 to 3.7 million calls/s. A write copies the whole pages it covers (parts of 16 KiB or more that start a page) before it takes the lock, and under the lock only swaps them in, so 8 threads writing big blocks copy in parallel: without that, 8-thread 1 MiB writes through a drive were 20% slower than `MemFs`'s.
 - **Pages** of 64 KiB, as `Arc<[u8]>`, changed by copy-on-write, so a snapshot copies pointers, not data. A file's last page is cut to the bytes it uses, so 100,000 files of 1 KiB take well under 1 GiB. Pages come from the Rust heap and are not locked (OD-10).
 - **The size limit** counts file data (the bytes the pages hold, so holes are free) and, per directory entry, a fixed 512 bytes plus its name's bytes. M5-03 measured about 340 bytes of bookkeeping per entry with 100,000 files; the rest covers hash tables just after they grow and the heap's own overhead, so the limit is never less than the memory used (`tests/memory.rs` checks it). A write, create, `mkdir` or rename to a longer name past it fails with `NoSpace` (`STATUS_DISK_FULL`, §5.8) and changes nothing; overwriting bytes a file already holds never fails. A removed file still open keeps its data counted until its last handle closes. `statfs` reports the size and what is used. There is no `max_write` limit: any write works, and the reported limits (16 MiB) only tell callers how to split.
-- **Names** are stored as given, case included, with an index per directory by how names compare on Windows ignoring case. `find_name` (§5.4) answers from it (until M5-05 adds it to `RemoteFs`, a method of `RamFs` itself), with the same rule as §5.6: an exact match first, then a case-insensitive one only when exactly one entry matches.
+- **Names** are stored as given, case included, with an index per directory by how names compare on Windows ignoring case. `find_name` (§5.4) answers from it, with the same rule as §5.6: an exact match first, then a case-insensitive one only when exactly one entry matches.
 - **A change counter** goes up with every change, so a save can tell whether there is anything to save.
 - Symbolic and hard links cannot be made (§5.6), so a RAM disk has none.
 
@@ -1238,7 +1239,8 @@ Buttons: *Open file location*, *Close*.
 In the window, like the delete question, with focus on *Cancel*:
 - **Unmounting a mode *None* disk that holds data** (FR-RAM-04): "The contents of R: will be lost. Unmount anyway?" [*Unmount*] [*Cancel*]. An empty disk, or one in mode 2, unmounts without asking.
 - ***Unmount all***, when it includes such disks: "Unmount N drives? The contents of R: and S: will be lost." [*Unmount all*] [*Cancel*]. **Quit** adds the same sentence to its question (FR-APP-04).
-- **Deleting a RAM disk profile:** the delete question adds "Its contents will be lost." when it is mounted with data in mode *None*, and "Its saved image will be deleted." when it has an image (FR-PROF-07).
+- **Deleting a RAM disk profile:** "Delete "Scratch"?", or "Unmount and delete "Scratch"?" while it is mounted: a RAM disk has no password to mention. The question adds "Its contents will be lost." when it is mounted with data in mode *None*, and "Its saved image will be deleted." when it has an image (FR-PROF-07).
+- **Until images are saved (M5-07, M5-08),** a mode 2 disk loses its contents at unmount as a mode *None* one does, so these questions treat it as one. *Holds data* means any file or folder, even an empty one, including a removed file that a program still has open.
 - **An unmount whose save failed** (FR-RAM-06): "R: could not be saved: {reason}. Unmount anyway and lose the changes since 14:02?" ("…all its changes" when it was never saved) [*Unmount anyway*] [*Cancel*]. *Cancel* leaves it mounted, with E-RAM-SAVE on the row.
 
 ### 7.5 Settings page

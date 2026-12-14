@@ -21,4 +21,4 @@ mod status;
 mod volume;
 
 pub use backend::WinFspBackend;
-pub use volume::{Volume, VolumeConfig};
+pub use volume::{Caching, Volume, VolumeConfig};

@@ -32,7 +32,7 @@ use drivemount_core::config::{
     Config, ConfigStore, ReadOnlyReason, SettingProblem, Settings, Theme, UnreadableProfile,
 };
 use drivemount_core::manager::{MountEvent, MountState, ProfileChangeError};
-use drivemount_core::profile::Profile;
+use drivemount_core::profile::{Profile, Protocol};
 use drivemount_smb::{DriveStatus, OtherDrive};
 use drivemount_vfs::{ConnectError, DriveLetter, HostKeyDecision, MountError, Secret, SecretSlot};
 use drivemount_win::drives::Space;
@@ -251,6 +251,10 @@ enum Asking {
     Delete(Key),
     /// Quitting with drives up (FR-APP-04).
     Quit,
+    /// Unmounting a RAM disk that would lose what it holds (FR-RAM-04).
+    LosingContents(Uuid),
+    /// *Unmount all*, which would lose what RAM disks hold (FR-MNT-09, FR-RAM-04).
+    UnmountAll,
     /// Unmounting a drive with files open on it (FR-SMB-04).
     FilesOpen(Uuid),
     /// Saving a profile in place of a drive mapped outside DriveMount (FR-SMB-10); with files open
@@ -529,6 +533,12 @@ impl MainUi {
         Arc::new(UiPrompter::new(Arc::clone(&self.inner.mailbox)))
     }
 
+    /// Whether a mounted RAM disk holds data, which decides whether unmounting it asks first
+    /// (FR-RAM-04). The engine says so whenever that changes.
+    pub fn set_ram_holds_data(&self, id: Uuid, holds_data: bool) {
+        self.inner.list.borrow_mut().set_holds_data(id, holds_data);
+    }
+
     /// The answer to [`UiCommand::FindFreeLetters`].
     pub fn set_free_letters(&self, letters: Vec<DriveLetter>) {
         self.inner.set_free_letters(letters);
@@ -795,11 +805,54 @@ impl Inner {
         }
     }
 
+    /// Asks first when that would lose what RAM disks hold (FR-MNT-09, FR-RAM-04).
     fn unmount_all(&self) {
-        let ids = self.list.borrow().unmountable();
+        let (ids, losing) = {
+            let list = self.list.borrow();
+            let ids = list.unmountable();
+            let losing = list.letters_losing_contents(&ids);
+            (ids, losing)
+        };
+        if losing.is_empty() {
+            self.unmount_these(ids);
+            return;
+        }
+        let Some(window) = self.window.upgrade() else {
+            return;
+        };
+        // From the tray, the window may be hidden.
+        self.bring_to_front();
+        let texts = window.global::<Texts>();
+        let drives = i32::try_from(ids.len()).unwrap_or(i32::MAX);
+        let question = format!(
+            "{} {}",
+            texts.invoke_unmount_all_question(drives),
+            contents_lost(&texts, &losing)
+        );
+        *self.asking.borrow_mut() = Some(Asking::UnmountAll);
+        window.set_question_yes(texts.invoke_unmount_all_yes());
+        window.set_question(question.into());
+    }
+
+    fn unmount_these(&self, ids: Vec<Uuid>) {
         for id in ids {
             self.send(UiCommand::Unmount(id));
         }
+    }
+
+    /// Unmounts a profile, asking first if that would lose what its RAM disk holds (FR-RAM-04).
+    fn unmount(&self, id: Uuid) {
+        let losing = self.list.borrow().losing_contents(id);
+        let (Some(letter), Some(window)) = (losing, self.window.upgrade()) else {
+            self.send(UiCommand::Unmount(id));
+            return;
+        };
+        // From the tray, the window may be hidden.
+        self.bring_to_front();
+        let texts = window.global::<Texts>();
+        *self.asking.borrow_mut() = Some(Asking::LosingContents(id));
+        window.set_question_yes(texts.invoke_unmount_losing_yes());
+        window.set_question(texts.invoke_unmount_losing_question(letter.to_string().into()));
     }
 
     /// Esc with nothing left to close: to the tray, or minimized if there is no tray to come back
@@ -821,7 +874,12 @@ impl Inner {
     /// Quits, asking first if drives are up (FR-APP-04). Those connecting count, as they are about
     /// to be drives.
     fn quit(&self) {
-        let drives = self.list.borrow().unmountable().len();
+        let (drives, losing) = {
+            let list = self.list.borrow();
+            let ids = list.unmountable();
+            let losing = list.letters_losing_contents(&ids);
+            (ids.len(), losing)
+        };
         let Some(window) = self.window.upgrade() else {
             return;
         };
@@ -832,9 +890,16 @@ impl Inner {
         // From the tray, the window may be hidden.
         self.bring_to_front();
         let texts = window.global::<Texts>();
+        let mut question = texts
+            .invoke_quit_question(i32::try_from(drives).unwrap_or(i32::MAX))
+            .to_string();
+        // RAM disks that keep nothing are named (FR-APP-04).
+        if !losing.is_empty() {
+            question = format!("{question} {}", contents_lost(&texts, &losing));
+        }
         *self.asking.borrow_mut() = Some(Asking::Quit);
         window.set_question_yes(texts.invoke_quit_yes());
-        window.set_question(texts.invoke_quit_question(i32::try_from(drives).unwrap_or(i32::MAX)));
+        window.set_question(question.into());
     }
 
     fn has_tray(&self) -> bool {
@@ -1164,7 +1229,10 @@ impl Inner {
         self.send(match row.primary {
             Primary::Mount | Primary::Retry => UiCommand::Mount(row.id),
             Primary::Cancel => UiCommand::Cancel(row.id),
-            Primary::Unmount => UiCommand::Unmount(row.id),
+            Primary::Unmount => {
+                self.unmount(row.id);
+                return;
+            }
         });
     }
 
@@ -1290,13 +1358,30 @@ impl Inner {
             Body::Profile(row) if !row.can_delete => return,
             Body::Profile(row) => {
                 let name = SharedString::from(&row.name);
-                match self.list.borrow().state_of(row.id) {
+                let list = self.list.borrow();
+                let mounted = match list.state_of(row.id) {
                     MountState::Connecting
                     | MountState::Mounted
                     | MountState::Reconnecting
-                    | MountState::Unmounting => texts.invoke_delete_mounted_question(name),
-                    MountState::Disconnected | MountState::Error(_) => {
-                        texts.invoke_delete_question(name)
+                    | MountState::Unmounting => true,
+                    MountState::Disconnected | MountState::Error(_) => false,
+                };
+                let is_ram = list
+                    .profile(row.id)
+                    .is_some_and(|profile| matches!(profile.protocol, Protocol::Ram(_)));
+                match (is_ram, mounted) {
+                    (false, true) => texts.invoke_delete_mounted_question(name),
+                    (false, false) => texts.invoke_delete_question(name),
+                    (true, false) => texts.invoke_delete_ram_question(name),
+                    // Spec §7.4.4: what a disk that keeps nothing holds is lost.
+                    (true, true) => {
+                        let question = texts.invoke_delete_ram_mounted_question(name);
+                        if list.losing_contents(row.id).is_some() {
+                            let lost = texts.invoke_delete_contents_lost();
+                            format!("{question} {lost}").into()
+                        } else {
+                            question
+                        }
                     }
                 }
             }
@@ -1350,6 +1435,16 @@ impl Inner {
             Some(Asking::Delete(key)) => Some(key),
             Some(Asking::Quit) => {
                 self.send(UiCommand::Quit);
+                return;
+            }
+            Some(Asking::LosingContents(id)) => {
+                self.send(UiCommand::Unmount(id));
+                return;
+            }
+            // What is up now, which may be less than when it asked.
+            Some(Asking::UnmountAll) => {
+                let ids = self.list.borrow().unmountable();
+                self.unmount_these(ids);
                 return;
             }
             Some(Asking::FilesOpen(id)) => {
@@ -1812,6 +1907,19 @@ fn line_text(texts: &Texts<'_>, line: &Line, own: &[DriveLetter]) -> (SharedStri
         Line::NeedsCorrecting => (texts.invoke_needs_correcting(), true),
         Line::Failed(error) => (shown_error_among(texts, error, own).line(), true),
     }
+}
+
+/// "The contents of R:, S: and T: will be lost." (spec §7.4.4). `letters` is not empty.
+fn contents_lost(texts: &Texts<'_>, letters: &[DriveLetter]) -> String {
+    let names: Vec<String> = letters.iter().map(ToString::to_string).collect();
+    let listed = match names.split_last() {
+        None => String::new(),
+        Some((last, [])) => last.clone(),
+        Some((last, rest)) => texts
+            .invoke_list_and(rest.join(", ").into(), last.into())
+            .to_string(),
+    };
+    texts.invoke_contents_lost(listed.into()).to_string()
 }
 
 #[cfg(test)]

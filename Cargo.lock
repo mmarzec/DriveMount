@@ -1358,6 +1358,7 @@ dependencies = [
  "anyhow",
  "drivemount-core",
  "drivemount-nfs",
+ "drivemount-ram",
  "drivemount-sftp",
  "drivemount-smb",
  "drivemount-vfs",

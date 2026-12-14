@@ -28,8 +28,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use drivemount_vfs::{
-    ConnectError, DriveLetter, MountBackend, MountError, Prompter, Secret, SecretSlot, SecretStore,
-    async_trait,
+    ConnectError, DriveLetter, MountBackend, MountError, Prompter, RamStatus, Secret, SecretSlot,
+    SecretStore, async_trait,
 };
 use thiserror::Error;
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
@@ -234,7 +234,12 @@ struct ActorHandle {
     status: watch::Receiver<MountEvent>,
     /// The token of the mount in progress, or of one that is over, which cancelling does nothing to.
     cancel: Arc<Mutex<CancellationToken>>,
+    /// What the mounted RAM disk says about itself, while it is mounted.
+    ram: RamSlot,
 }
+
+/// Where a profile's task puts its RAM disk's status while the disk is mounted.
+pub(crate) type RamSlot = Arc<Mutex<Option<watch::Receiver<RamStatus>>>>;
 
 struct Inner {
     shared: Arc<Shared>,
@@ -299,18 +304,21 @@ impl MountManager {
             detail: None,
         });
         let cancel = Arc::new(Mutex::new(CancellationToken::new()));
+        let ram = RamSlot::default();
         let actor = Actor::new(
             id,
             Arc::clone(&self.inner.shared),
             inbox,
             status_sender,
             Arc::clone(&cancel),
+            Arc::clone(&ram),
         );
         tokio::spawn(actor.run());
         ActorHandle {
             inbox: inbox_sender,
             status,
             cancel,
+            ram,
         }
     }
 
@@ -417,6 +425,16 @@ impl MountManager {
                 .unwrap_or_else(PoisonError::into_inner)
                 .cancel();
         }
+    }
+
+    /// Follows what a mounted RAM disk holds (FR-RAM-04), from before the event that says it is
+    /// *Mounted* until it is *Disconnected* again. `None` for any other profile, or a RAM disk that
+    /// is not mounted. Never waits.
+    #[must_use]
+    pub fn ram_status(&self, id: Uuid) -> Option<watch::Receiver<RamStatus>> {
+        let actors = self.actors();
+        let slot = actors.get(&id)?.ram.lock();
+        slot.unwrap_or_else(PoisonError::into_inner).clone()
     }
 
     /// Every drive letter a mount holds now, from when it is chosen until the mount ends (spec §5.5):

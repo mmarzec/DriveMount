@@ -2,6 +2,23 @@
 
 Notes for the next session: decisions, open issues and anything half-done. Newest first.
 
+## 2026-12-14: M5-05 RAM disk backend and engine
+
+**Status: done; M5-05 ticked, on branch `feat/m5-05-ram-backend` (not merged).** CHECKS_LINE
+
+- **`RemoteFs::find_name`** (vfs): `FsResult<Result<Option<String>, NameError>>`, as `CachedFs`'s was; the default lists the directory and applies `resolve_name`. `CachedFs`'s inherent method became its override, `RamFs`'s too; `Arc`, `DeadlineFs` (as a `find_name` span) and `SessionFs` pass it on. A new contract case, `find_name`, holds every backend to it.
+- **`ReadAhead::direct`**: no prefetch and no tasks, each read asks for what it needs (looping on short answers).
+- **`RamStatus { holds_data }`** and `MountBackend::ram_status` (default `None`). `RamFs::status()` is a watch that changes only when `used` goes between 0 and more (a guard on the write lock compares an `AtomicBool`), so following it costs nothing per write. *Holds data* is `used > 0`: any entry, even an empty file or folder, or a removed file still open. `drivemount-ram` now depends on `tokio` (for `watch`).
+- **`RamConnector`** (`drivemount-ram`): one `Arc<RamFs>` for the mount, `probe` → `Ok(0)`, `session_ended` never.
+- **WinFsp:** `VolumeConfig.cache_ttl` became `caching: Caching::{Server { ttl }, Local}`, plus `network_drive`. `Local`: the stack is `DeadlineFs<SessionFs>` without `CachedFs` (`Stack` is now `dyn RemoteFs`), writes go straight to the file system (no write-behind task), reads use `ReadAhead::direct`, `statfs` is asked each time (not 30 s), and `FileInfoTimeout` is `INFINITE`. Without `network_drive` there is no prefix and no `_LabelFromReg` (Explorer takes the volume label).
+- **App:** the factory's `Protocol::Ram` gives a `RamDrive` (`WinFspBackend<RamConnector>` + status; `reconnect` does nothing, health stays `Ok`); file system `DM-RAM`. *Test connection* for a RAM profile says "a RAM disk has no connection to test" (the form will not offer it).
+- **Manager:** `MountManager::ram_status(id)`, set before the *Mounted* event, cleared at *Disconnected*/*Connecting*/*Error*. The backend is dropped at unmount, which frees the memory.
+- **Engine and window (FR-RAM-04, §7.4.4):** the engine follows each mounted RAM disk's status (`follow_ram`, at most one message per 100 ms) and calls `MainUi::set_ram_holds_data`. `ListState::losing_contents` decides; Unmount (row and tray), *Unmount all*, Quit and Delete ask as §7.4.4 says, listing letters "R:, S: and T:". Delete for a RAM profile no longer mentions a password.
+- **Decided here, in the spec now:** until M5-07/M5-08 save images, a mode 2 disk loses its contents at unmount too, so it gets the same questions (`profile::SAVES_RAM_IMAGES`, `Persistence::loses_contents`); M5-08 sets the constant to true and the test `a_mode_2_disk_asks_only_while_images_are_not_saved` follows. Mode 2 disks mount empty until M5-07.
+- **Through a real drive** (`apps/drivemount/tests/ram_drive.rs`, `--ignored`, debug build): fsx 10,000 operations in 5.8 s as a local disk and 4.6 s as a network drive; `GetDriveTypeW` 3 and 4; label and `DM-RAM` right; a 16 MiB disk reports 16 MiB and `ERROR_DISK_FULL` past it; 1 GiB written put private memory from 4 to 1,035 MiB, and it was back to 5 MiB as soon as the unmount returned. HUNDRED_K_LINE
+- **Left for later:** `RamStatus`'s size, used, progress and last save (M5-06 to M5-08); the full 4 GiB memory check (M5-09).
+- **Next:** M5-06 (UI) or M5-07 (image), once this is merged.
+
 ## 2026-12-13: M5-04 RAM disk profile and configuration
 
 **Status: done; M5-04 ticked, on branch `feat/m5-04-ram-profile` (not merged).** `fmt`, `clippy --workspace --all-targets -D warnings`, `cargo deny`, the SPDX check and `cargo test --workspace` (1,419 passed, 215 ignored as before) pass.

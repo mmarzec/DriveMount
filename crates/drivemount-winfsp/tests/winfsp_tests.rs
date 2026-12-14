@@ -31,7 +31,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use drivemount_vfs::{Connector, RemoteFs};
-use drivemount_winfsp::{Volume, VolumeConfig};
+use drivemount_winfsp::{Caching, Volume, VolumeConfig};
 use support::{Probe, Sftp, TrustOnce, eventually, free_letter, unique_slug};
 use tokio::runtime::Runtime;
 
@@ -180,7 +180,10 @@ fn run_suite(fs: Arc<dyn RemoteFs>, runtime: &Runtime, what: &str, sftp: bool) {
         label: "winfsp-tests".to_owned(),
         file_system_name: "DM-SFTP".to_owned(),
         op_timeout: Duration::from_secs(30),
-        cache_ttl: Duration::from_secs(5),
+        caching: Caching::Server {
+            ttl: Duration::from_secs(5),
+        },
+        network_drive: true,
         threads: 0,
         read_only: false,
     };

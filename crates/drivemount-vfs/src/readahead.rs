@@ -40,6 +40,8 @@ pub struct ReadAhead<F: ?Sized> {
     fs: Arc<F>,
     handle: Arc<RemoteHandle>,
     chunk_size: u32,
+    /// Whether to fetch ahead at all: not for [`direct`](Self::direct) readers.
+    prefetch: bool,
     state: Mutex<State>,
 }
 
@@ -53,6 +55,7 @@ impl<F: RemoteFs + ?Sized> ReadAhead<F> {
             handle: Arc::new(handle),
             chunk_size: u32::try_from(MAX_BYTES_IN_FLIGHT)
                 .map_or(max_read, |max| max_read.min(max)),
+            prefetch: true,
             state: Mutex::new(State {
                 position: None,
                 window: 0,
@@ -60,6 +63,17 @@ impl<F: RemoteFs + ?Sized> ReadAhead<F> {
                 chunks: VecDeque::new(),
                 tasks: JoinSet::new(),
             }),
+        }
+    }
+
+    /// A reader that never fetches ahead and starts no tasks: each read asks for just what it needs,
+    /// in order. For a file system as fast as memory (a RAM disk, spec §5.11), where fetching ahead
+    /// costs more than it saves.
+    #[must_use]
+    pub fn direct(fs: Arc<F>, handle: RemoteHandle) -> Self {
+        Self {
+            prefetch: false,
+            ..Self::new(fs, handle)
         }
     }
 
@@ -78,6 +92,9 @@ impl<F: RemoteFs + ?Sized> ReadAhead<F> {
     pub async fn read(&self, offset: u64, len: u32) -> FsResult<Bytes> {
         if len == 0 {
             return Ok(Bytes::new());
+        }
+        if !self.prefetch {
+            return self.read_direct(offset, len).await;
         }
         let mut guard = self.state.lock().await;
         let state = &mut *guard;
@@ -136,6 +153,26 @@ impl<F: RemoteFs + ?Sized> ReadAhead<F> {
                     }
                 }
             }
+        }
+        Ok(join(parts))
+    }
+
+    /// What [`read`](Self::read) does for a [`direct`](Self::direct) reader: asks until it has
+    /// `len` bytes or reaches the end, a request of at most the chunk size at a time.
+    async fn read_direct(&self, offset: u64, len: u32) -> FsResult<Bytes> {
+        let mut parts = Vec::new();
+        let mut done = 0;
+        while done < len {
+            let ask = (len - done).min(self.chunk_size.max(1));
+            let bytes = self
+                .fs
+                .read(&self.handle, offset + u64::from(done), ask)
+                .await?;
+            if bytes.is_empty() {
+                break;
+            }
+            done += u32::try_from(bytes.len()).unwrap_or(ask).min(ask);
+            parts.push(bytes);
         }
         Ok(join(parts))
     }

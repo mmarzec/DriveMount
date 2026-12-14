@@ -4,7 +4,7 @@
 //! and what each may do. It knows nothing of Slint, and holds no text to translate, so all of it can
 //! be tested without a window.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use drivemount_core::config::{Config, Settings, UnreadableProfile};
 use drivemount_core::manager::{MountDetail, MountEvent, MountState};
@@ -281,6 +281,8 @@ pub(super) struct ListState {
     externals: Vec<ExternalDrive>,
     /// The room left on each mounted drive, by profile, and the letter it was read on.
     space: HashMap<Uuid, (DriveLetter, DriveSpace)>,
+    /// The mounted RAM disks that hold data (FR-RAM-04).
+    holding_data: HashSet<Uuid>,
 }
 
 impl ListState {
@@ -303,6 +305,8 @@ impl ListState {
             .retain(|id, _| config.profiles.iter().any(|profile| profile.id == *id));
         self.space
             .retain(|id, _| config.profiles.iter().any(|profile| profile.id == *id));
+        self.holding_data
+            .retain(|id| config.profiles.iter().any(|profile| profile.id == *id));
         self.config = config;
         self.settle_selection();
     }
@@ -399,7 +403,47 @@ impl ListState {
         {
             self.space.remove(&event.id);
         }
+        // What a disk held went with its drive.
+        if live.is_none() {
+            self.holding_data.remove(&event.id);
+        }
         notice
+    }
+
+    /// Whether a mounted RAM disk holds data, as the engine follows it.
+    pub(super) fn set_holds_data(&mut self, id: Uuid, holds_data: bool) {
+        let mounted = self
+            .status
+            .get(&id)
+            .is_some_and(|(state, detail)| live_letter(state, *detail).is_some());
+        if holds_data && mounted {
+            self.holding_data.insert(id);
+        } else {
+            self.holding_data.remove(&id);
+        }
+    }
+
+    /// The letter whose contents unmounting this profile would lose: a mounted RAM disk that holds
+    /// data in a mode that keeps none (FR-RAM-04, spec §7.4.4). `None` for anything else.
+    pub(super) fn losing_contents(&self, id: Uuid) -> Option<DriveLetter> {
+        let Protocol::Ram(ram) = &self.profile(id)?.protocol else {
+            return None;
+        };
+        if !ram.persistence.loses_contents() || !self.holding_data.contains(&id) {
+            return None;
+        }
+        let (state, detail) = self.status.get(&id)?;
+        live_letter(state, *detail)
+    }
+
+    /// The letters [`losing_contents`](Self::losing_contents) gives for these profiles, in order.
+    pub(super) fn letters_losing_contents(&self, ids: &[Uuid]) -> Vec<DriveLetter> {
+        let mut letters: Vec<_> = ids
+            .iter()
+            .filter_map(|id| self.losing_contents(*id))
+            .collect();
+        letters.sort_unstable();
+        letters
     }
 
     /// The mounted drives whose room left is worth reading: each profile that is *Mounted*, and its

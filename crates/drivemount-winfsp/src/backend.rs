@@ -188,7 +188,9 @@ impl<C: Connector> MountBackend for WinFspBackend<C> {
 struct VisibleDrive {
     volume: Volume,
     letter: DriveLetter,
-    slug: String,
+    /// A network drive's slug, whose name Explorer has in `_LabelFromReg`. A local disk has none:
+    /// Explorer names it by its volume label.
+    labelled: Option<String>,
     hidden: std::sync::Once,
 }
 
@@ -199,21 +201,25 @@ impl VisibleDrive {
         runtime: Handle,
         letter: DriveLetter,
     ) -> Result<Self, MountError> {
-        let slug = config.slug.clone();
+        let labelled = config.network_drive.then(|| config.slug.clone());
         // Without the label the drive still works, under a name made from its UNC path.
-        if let Err(error) = shell::set_drive_label(&slug, &fit_label(&config.label)) {
+        if let Some(slug) = &labelled
+            && let Err(error) = shell::set_drive_label(slug, &fit_label(&config.label))
+        {
             warn!(%error, %slug, "could not set the name Explorer shows");
         }
         let volume = Volume::new(fs, config, runtime);
         if let Err(error) = volume.start(letter) {
-            forget_label(&slug);
+            if let Some(slug) = &labelled {
+                forget_label(slug);
+            }
             return Err(error);
         }
         shell::notify_drive_added(letter);
         Ok(Self {
             volume,
             letter,
-            slug,
+            labelled,
             hidden: std::sync::Once::new(),
         })
     }
@@ -222,7 +228,9 @@ impl VisibleDrive {
         self.hidden.call_once(|| {
             self.volume.stop();
             shell::notify_drive_removed(self.letter);
-            forget_label(&self.slug);
+            if let Some(slug) = &self.labelled {
+                forget_label(slug);
+            }
         });
     }
 }

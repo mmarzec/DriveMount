@@ -24,7 +24,7 @@ use drivemount_vfs::{
     RemoteFs, Secret, async_trait,
 };
 use drivemount_win::drives::is_letter_free;
-use drivemount_winfsp::{VolumeConfig, WinFspBackend};
+use drivemount_winfsp::{Caching, VolumeConfig, WinFspBackend};
 use support::proxy::{Link, Proxy};
 use support::sftp_server::SftpServer;
 use support::{Op, Probe, Sftp, TrustOnce, eventually, free_letter, pattern, unique_slug};
@@ -101,7 +101,10 @@ fn config(label: &str) -> VolumeConfig {
         label: label.to_owned(),
         file_system_name: "DM-SFTP".to_owned(),
         op_timeout: Duration::from_secs(30),
-        cache_ttl: Duration::from_secs(5),
+        caching: Caching::Server {
+            ttl: Duration::from_secs(5),
+        },
+        network_drive: true,
         threads: 0,
         read_only: false,
     }
@@ -582,7 +585,9 @@ fn reconnect_setup(op_timeout: Duration) -> Setup {
     let mut settings = config("Reconnect");
     settings.op_timeout = op_timeout;
     // Every look goes to the server, so a test sees what the connection does.
-    settings.cache_ttl = Duration::ZERO;
+    settings.caching = Caching::Server {
+        ttl: Duration::ZERO,
+    };
     setup_with(settings)
 }
 

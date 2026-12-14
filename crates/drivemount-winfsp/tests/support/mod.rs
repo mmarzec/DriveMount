@@ -29,7 +29,7 @@ use drivemount_vfs::{
     RemoteFs, RemoteHandle, RemotePath, Secret, SecretRequest, async_trait,
 };
 use drivemount_win::drives::is_letter_free;
-use drivemount_winfsp::{Volume, VolumeConfig};
+use drivemount_winfsp::{Caching, Volume, VolumeConfig};
 #[allow(unused_imports)] // Each test binary uses its own part of this.
 pub use exerciser::MappedFile;
 use sftp_server::SftpServer;
@@ -499,7 +499,10 @@ impl Drive {
             label: options.label,
             file_system_name: "DM-SFTP".to_owned(),
             op_timeout: options.op_timeout,
-            cache_ttl: options.cache_ttl,
+            caching: Caching::Server {
+                ttl: options.cache_ttl,
+            },
+            network_drive: true,
             threads: 0,
             read_only: options.read_only,
         };

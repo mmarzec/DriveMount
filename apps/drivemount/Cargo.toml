@@ -20,6 +20,7 @@ workspace = true
 [dependencies]
 drivemount-core = { workspace = true }
 drivemount-nfs = { workspace = true }
+drivemount-ram = { workspace = true }
 drivemount-sftp = { workspace = true }
 drivemount-vfs = { workspace = true }
 
@@ -56,4 +57,10 @@ i-slint-backend-testing = { workspace = true }
 i-slint-core = { workspace = true }
 sha1 = { workspace = true }
 sha2 = { workspace = true }
-windows = { workspace = true, features = ["Win32_Foundation", "Win32_System_Memory"] }
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Memory",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Threading",
+] }

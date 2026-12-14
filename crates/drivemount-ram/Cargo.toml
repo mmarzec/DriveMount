@@ -16,6 +16,8 @@ workspace = true
 drivemount-vfs = { workspace = true }
 async-trait = { workspace = true }
 bytes = { workspace = true }
+# For the status watch (`RamStatus`).
+tokio = { workspace = true }
 
 [dev-dependencies]
 drivemount-vfs = { workspace = true, features = ["testing"] }

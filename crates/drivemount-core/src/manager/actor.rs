@@ -9,8 +9,8 @@ use std::time::Duration;
 
 use drivemount_vfs::{
     ConnectError, Health, HostKeyDecision, HostKeyRequest, KbdIntRequest, LoginAnswer,
-    LoginRequest, MountBackend, MountError, Prompter, Remember, Secret, SecretRequest, SecretSlot,
-    async_trait,
+    LoginRequest, MountBackend, MountError, Prompter, RamStatus, Remember, Secret, SecretRequest,
+    SecretSlot, async_trait,
 };
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::spawn_blocking;
@@ -21,7 +21,7 @@ use uuid::Uuid;
 
 use super::letters::Allocation;
 use super::{
-    MountDetail, MountEvent, MountRefused, MountState, ProfileChangeError, Shared, change,
+    MountDetail, MountEvent, MountRefused, MountState, ProfileChangeError, RamSlot, Shared, change,
     may_mount_while_read_only,
 };
 use crate::config::{LetterConflict, Settings};
@@ -126,6 +126,7 @@ pub(super) struct Actor {
     inbox: mpsc::Receiver<Message>,
     status: watch::Sender<MountEvent>,
     cancel: Arc<Mutex<CancellationToken>>,
+    ram: RamSlot,
 }
 
 impl Actor {
@@ -135,6 +136,7 @@ impl Actor {
         inbox: mpsc::Receiver<Message>,
         status: watch::Sender<MountEvent>,
         cancel: Arc<Mutex<CancellationToken>>,
+        ram: RamSlot,
     ) -> Self {
         Self {
             id,
@@ -142,6 +144,7 @@ impl Actor {
             inbox,
             status,
             cancel,
+            ram,
         }
     }
 
@@ -176,6 +179,13 @@ impl Actor {
     /// Every transition goes through here (spec §5.5).
     fn set(&self, state: MountState, detail: Option<MountDetail>) {
         info!(id = %self.id, ?state, ?detail, "mount state");
+        // A drive that is gone says nothing more about what it held.
+        if matches!(
+            state,
+            MountState::Disconnected | MountState::Connecting | MountState::Error(_)
+        ) {
+            self.ram_status(None);
+        }
         let event = MountEvent {
             id: self.id,
             state,
@@ -247,6 +257,8 @@ impl Actor {
             }
             Ok(Ok(connected)) => {
                 self.keep_remembered(connected.backend.as_ref()).await;
+                // Before anyone hears it is mounted, so that whoever does can ask.
+                self.ram_status(connected.backend.ram_status());
                 let detail = MountDetail {
                     letter: connected.allocation.letter(),
                     instead_of: connected.allocation.instead_of(),
@@ -537,6 +549,10 @@ impl Actor {
         };
         answer(reply, deleted);
         flow
+    }
+
+    fn ram_status(&self, status: Option<watch::Receiver<RamStatus>>) {
+        *self.ram.lock().unwrap_or_else(PoisonError::into_inner) = status;
     }
 
     async fn keep_remembered(&self, backend: &dyn MountBackend) {

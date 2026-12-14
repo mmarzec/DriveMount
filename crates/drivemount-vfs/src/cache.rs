@@ -12,10 +12,11 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use tokio::time::Instant;
 
+use crate::names::found_name;
 use crate::{
     Attr, AttrChanges, AttrTarget, Capabilities, DirEntry, Disposition, FileKind, FsError,
     FsResult, FsStats, NameError, NameIndex, OpenMode, RemoteFs, RemoteHandle, RemotePath,
-    Resolved, resolve_name,
+    resolve_name,
 };
 
 /// The size limit of each of the three caches. A listing counts as one, plus one per entry it holds.
@@ -82,47 +83,6 @@ impl<F: RemoteFs> CachedFs<F> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Finds a Windows name in a directory, ignoring case where that is safe ([`resolve_name`]):
-    /// the remote name it means, or `None` if it means none, or more than one.
-    ///
-    /// The names of a directory are kept for the profile's TTL, like its listing, but unlike the
-    /// listing they stay up to date through this mount's own creates, removes and renames, as only
-    /// the names matter here. Filling a folder therefore lists it once, not once per new file.
-    ///
-    /// # Errors
-    ///
-    /// The outer error is listing the directory failing; the inner one is `windows_name` having no
-    /// remote form.
-    pub async fn find_name(
-        &self,
-        dir: &RemotePath,
-        windows_name: &str,
-    ) -> FsResult<Result<Option<String>, NameError>> {
-        let fill = {
-            let mut state = self.state();
-            let now = Instant::now();
-            if let Some(index) = state.names.get(dir, now) {
-                return Ok(found_name(index.resolve(windows_name)));
-            }
-            let listed = state
-                .listings
-                .get_with_expiry(dir, now)
-                .map(|(entries, expires)| (Arc::clone(entries), expires));
-            if let Some((entries, expires)) = listed {
-                // The names are only as fresh as the listing they come from.
-                let index = NameIndex::new(entries.iter().map(|entry| entry.name.as_str()));
-                let result = found_name(index.resolve(windows_name));
-                let weight = index.len() + 1;
-                state.names.insert(dir, index, weight, expires, now);
-                return Ok(result);
-            }
-            state.begin_fill(dir, now)
-        };
-        let entries = self.fetch_listing(dir, fill).await?;
-        let names = entries.iter().map(|entry| entry.name.as_str());
-        Ok(found_name(resolve_name(windows_name, names)))
-    }
-
     /// Lists a directory on the server, keeping the listing, its entries' attributes and its names
     /// unless a change overtook the answer.
     async fn fetch_listing(&self, path: &RemotePath, fill: Fill) -> FsResult<Vec<DirEntry>> {
@@ -157,15 +117,49 @@ impl<F: RemoteFs> CachedFs<F> {
 }
 
 /// The remote name a lookup found, if it found exactly one.
-fn found_name(resolved: Result<Resolved<'_>, NameError>) -> Result<Option<String>, NameError> {
-    Ok(match resolved? {
-        Resolved::Exact(name) | Resolved::CaseInsensitive(name) => Some(name.to_owned()),
-        Resolved::Ambiguous | Resolved::NotFound => None,
-    })
-}
-
 #[async_trait]
 impl<F: RemoteFs> RemoteFs for CachedFs<F> {
+    /// Finds a Windows name in a directory, ignoring case where that is safe ([`resolve_name`]):
+    /// the remote name it means, or `None` if it means none, or more than one.
+    ///
+    /// The names of a directory are kept for the profile's TTL, like its listing, but unlike the
+    /// listing they stay up to date through this mount's own creates, removes and renames, as only
+    /// the names matter here. Filling a folder therefore lists it once, not once per new file.
+    ///
+    /// # Errors
+    ///
+    /// The outer error is listing the directory failing; the inner one is `windows_name` having no
+    /// remote form.
+    async fn find_name(
+        &self,
+        dir: &RemotePath,
+        windows_name: &str,
+    ) -> FsResult<Result<Option<String>, NameError>> {
+        let fill = {
+            let mut state = self.state();
+            let now = Instant::now();
+            if let Some(index) = state.names.get(dir, now) {
+                return Ok(found_name(index.resolve(windows_name)));
+            }
+            let listed = state
+                .listings
+                .get_with_expiry(dir, now)
+                .map(|(entries, expires)| (Arc::clone(entries), expires));
+            if let Some((entries, expires)) = listed {
+                // The names are only as fresh as the listing they come from.
+                let index = NameIndex::new(entries.iter().map(|entry| entry.name.as_str()));
+                let result = found_name(index.resolve(windows_name));
+                let weight = index.len() + 1;
+                state.names.insert(dir, index, weight, expires, now);
+                return Ok(result);
+            }
+            state.begin_fill(dir, now)
+        };
+        let entries = self.fetch_listing(dir, fill).await?;
+        let names = entries.iter().map(|entry| entry.name.as_str());
+        Ok(found_name(resolve_name(windows_name, names)))
+    }
+
     async fn stat(&self, path: &RemotePath) -> FsResult<Attr> {
         let fill = {
             let mut state = self.state();

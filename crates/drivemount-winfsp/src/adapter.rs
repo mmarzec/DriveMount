@@ -9,8 +9,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use drivemount_vfs::{
-    Attr, AttrChanges, AttrTarget, Bytes, CachedFs, DeadlineFs, DirEntry, Disposition, FileKind,
-    FsError, FsResult, FsStats, OpenMode, ReadAhead, RemoteFs, RemoteHandle, RemotePath, Resolved,
+    Attr, AttrChanges, AttrTarget, Bytes, DeadlineFs, DirEntry, Disposition, FileKind, FsError,
+    FsResult, FsStats, OpenMode, ReadAhead, RemoteFs, RemoteHandle, RemotePath, Resolved,
     SessionFs, remote_to_windows, resolve_name, windows_to_remote,
 };
 use futures::{StreamExt, TryStreamExt, stream};
@@ -43,8 +43,9 @@ use crate::{attrs, paths, security};
 /// them (spec §5.6), and above the session in use, so that waiting for a reconnect has the same
 /// limit as any call (FR-REC-04).
 pub(crate) type Deadline = DeadlineFs<Arc<SessionFs>>;
-/// The file system the callbacks use.
-pub(crate) type Stack = CachedFs<Arc<Deadline>>;
+/// The file system the callbacks use: `CachedFs` over the deadline layer for a server, the deadline
+/// layer alone for a RAM disk ([`Caching`](crate::Caching)).
+pub(crate) type Stack = dyn RemoteFs;
 
 /// How long `statfs` answers are kept (spec §5.8).
 const VOLUME_INFO_TTL: Duration = Duration::from_secs(30);
@@ -128,6 +129,10 @@ pub(crate) struct Adapter {
     pub(crate) sessions: Arc<SessionFs>,
     pub(crate) op_timeout: Duration,
     pub(crate) read_only: bool,
+    /// A RAM disk's drive ([`Caching::Local`](crate::Caching::Local)): writes go straight to the
+    /// file system rather than on behind the program, reads fetch nothing ahead, and the volume's
+    /// free space is asked for each time.
+    pub(crate) local: bool,
     pub(crate) runtime: Handle,
     pub(crate) label: String,
     pub(crate) descriptor: Vec<u8>,
@@ -644,7 +649,8 @@ impl Adapter {
 
     async fn volume_stats(&self) -> winfsp::Result<FsStats> {
         let remembered = *self.volume.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some((asked, stats)) = remembered
+        // A RAM disk's free space costs nothing to ask for, and is what Explorer shows (FR-RAM-02).
+        if let Some((asked, stats)) = remembered.filter(|_| !self.local)
             && asked.elapsed() < VOLUME_INFO_TTL
         {
             return Ok(stats);
@@ -847,9 +853,17 @@ impl FileSystemContext for Adapter {
                 len = len.min(told.size.saturating_sub(offset));
             }
             let data = &buffer[..usize::try_from(len).unwrap_or(buffer.len())];
-            self.write_behind(context, offset, Bytes::copy_from_slice(data))
-                .await
-                .map_err(fail)?;
+            if self.local {
+                // As fast as memory: going on behind the program would only cost a task.
+                let handle = self.writer(context).await.map_err(fail)?;
+                write_all(&self.fs, &handle, offset, Bytes::copy_from_slice(data))
+                    .await
+                    .map_err(fail)?;
+            } else {
+                self.write_behind(context, offset, Bytes::copy_from_slice(data))
+                    .await
+                    .map_err(fail)?;
+            }
             // Paging I/O is the cache manager writing back, or a mapped view being flushed, which
             // Windows waits for (`FlushViewOfFile`, and `CloseHandle` after a mapped write): these
             // can come after `Cleanup`, which can then no longer wait for them. So they arrive before
@@ -1171,7 +1185,12 @@ impl FileSystemContext for Adapter {
                         .open(&context.path(), OpenMode::read())
                         .await
                         .map_err(fail)?;
-                    empty.insert(ReadAhead::new(Arc::clone(&self.fs), handle))
+                    let fs = Arc::clone(&self.fs);
+                    empty.insert(if self.local {
+                        ReadAhead::direct(fs, handle)
+                    } else {
+                        ReadAhead::new(fs, handle)
+                    })
                 }
             };
             reader.read(offset, len).await.map_err(fail)

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! From a saved profile to something the manager can mount: SFTP and NFS through WinFsp, SMB through
-//! Windows itself, and the system's drive letters. Turning a saved profile into what a connector takes
+//! From a saved profile to something the manager can mount: SFTP, NFS and RAM disks through WinFsp,
+//! SMB through Windows itself, and the system's drive letters. Turning a saved profile into what a connector takes
 //! is the only part that does not need Windows.
 
 use std::path::Path;
@@ -16,6 +16,12 @@ use drivemount_vfs::{Secret, SecretSlot};
 
 /// The most dispatcher threads a drive gets (spec §6.1).
 const MOST_THREADS: u32 = 8;
+
+/// A RAM disk's size in bytes, from its profile's MiB.
+#[must_use]
+pub const fn ram_capacity(size_mib: u64) -> u64 {
+    size_mib.saturating_mul(1024 * 1024)
+}
 
 /// What an NFS connection needs, from what a profile says (FR-NFS-01). AUTH_SYS has no secret, and
 /// the profile's cache TTL is also how long a path's file handle is trusted (spec §5.10).
@@ -122,22 +128,25 @@ mod windows {
 
     use drivemount_core::config::Settings;
     use drivemount_core::manager::{BackendFactory, DriveLetters, RamDisks};
-    use drivemount_core::profile::{Profile, Protocol, SmbAuth as SavedSmbAuth, SmbProfile};
+    use drivemount_core::profile::{
+        Profile, Protocol, RamProfile, SmbAuth as SavedSmbAuth, SmbProfile,
+    };
     use drivemount_nfs::{NfsConnector, NfsOptions};
+    use drivemount_ram::RamConnector;
     use drivemount_sftp::connector::SftpConnector;
     use drivemount_smb::{SmbAuth, SmbBackend, SmbTarget};
     use drivemount_vfs::{
-        ConnectError, Connector, DriveLetter, Health, MountBackend, MountError, Prompter, RemoteFs,
-        Secret, SecretSlot, SecretStore, async_trait,
+        ConnectError, Connector, DriveLetter, Health, MountBackend, MountError, Prompter,
+        RamStatus, RemoteFs, Secret, SecretSlot, SecretStore, async_trait,
     };
     use drivemount_win::drives::is_letter_free;
-    use drivemount_winfsp::{VolumeConfig, WinFspBackend};
+    use drivemount_winfsp::{Caching, VolumeConfig, WinFspBackend};
     use tokio::sync::watch;
     use uuid::Uuid;
 
-    use super::{dispatcher_threads, nfs_profile, own_slot, sftp_profile};
+    use super::{dispatcher_threads, nfs_profile, own_slot, ram_capacity, sftp_profile};
 
-    /// The drive WinFsp shows for a profile: its name, its file system's, and its cache.
+    /// The drive WinFsp shows for a server's profile: its name, its file system's, and its cache.
     fn volume_config(
         profile: &Profile,
         settings: &Settings,
@@ -149,12 +158,25 @@ mod windows {
             .and_then(|cores| u32::try_from(cores.get()).ok());
         VolumeConfig {
             slug: profile.slug(),
+            network_drive: true,
             label: profile.name.clone(),
             file_system_name: file_system_name.to_owned(),
             op_timeout: Duration::from_secs(settings.op_timeout_secs),
-            cache_ttl: Duration::from_secs(cache_ttl_secs),
+            caching: Caching::Server {
+                ttl: Duration::from_secs(cache_ttl_secs),
+            },
             threads: dispatcher_threads(settings.winfsp_threads, cores),
             read_only: profile.read_only,
+        }
+    }
+
+    /// A RAM disk's drive (spec §5.11): a local disk unless *Show as network drive* is on (OD-7),
+    /// with none of a server's caches and WinFsp's kernel cache on.
+    fn ram_volume_config(profile: &Profile, ram: &RamProfile, settings: &Settings) -> VolumeConfig {
+        VolumeConfig {
+            network_drive: ram.network_drive,
+            caching: Caching::Local,
+            ..volume_config(profile, settings, "DM-RAM", 0)
         }
     }
 
@@ -184,8 +206,8 @@ mod windows {
         Some(PathBuf::from(home).join(".ssh").join("known_hosts"))
     }
 
-    /// What a RAM disk's mount says until M5-05 gives it a drive.
-    const RAM_NOT_YET: &str = "this DriveMount cannot mount RAM disks yet";
+    /// What *Test connection* says for a RAM disk, which the form does not offer (FR-RAM-01).
+    const RAM_UNTESTED: &str = "a RAM disk has no connection to test";
 
     /// FR-MNT-03's definition of a free letter.
     #[derive(Debug, Clone, Copy, Default)]
@@ -266,7 +288,15 @@ mod windows {
                     let config = volume_config(profile, settings, "DM-NFS", nfs.cache_ttl_secs);
                     return Ok(Box::new(WinFspBackend::new(connector, config)));
                 }
-                Protocol::Ram(_) => return Err(MountError::Other(RAM_NOT_YET.to_owned())),
+                Protocol::Ram(ram) => {
+                    let connector = RamConnector::new(ram_capacity(ram.size_mib));
+                    let status = connector.fs().status();
+                    let config = ram_volume_config(profile, ram, settings);
+                    return Ok(Box::new(RamDrive {
+                        drive: WinFspBackend::new(connector, config),
+                        status,
+                    }));
+                }
             };
             let timeout = Duration::from_secs(settings.op_timeout_secs);
             let connection = sftp_profile(sftp, &self.known_hosts, timeout, |slot| {
@@ -312,7 +342,7 @@ mod windows {
                     return connector.probe().await;
                 }
                 // A RAM disk has nothing to test (FR-RAM-01).
-                Protocol::Ram(_) => return Err(ConnectError::Other(RAM_NOT_YET.to_owned())),
+                Protocol::Ram(_) => return Err(ConnectError::Other(RAM_UNTESTED.to_owned())),
             };
             let timeout = Duration::from_secs(settings.op_timeout_secs);
             let connection = sftp_profile(sftp, &self.known_hosts, timeout, |slot| {
@@ -347,6 +377,42 @@ mod windows {
 
         async fn session_ended(&self) {
             self.0.session_ended().await;
+        }
+    }
+
+    /// A RAM disk's drive, and what it holds (FR-RAM-04). It has no connection to lose: its health
+    /// stays `Ok`, and there is nothing to reconnect (FR-RAM-12). Its memory goes when the manager
+    /// drops it, after the unmount (FR-RAM-10).
+    struct RamDrive {
+        drive: WinFspBackend<RamConnector>,
+        status: watch::Receiver<RamStatus>,
+    }
+
+    #[async_trait]
+    impl MountBackend for RamDrive {
+        async fn mount(
+            &self,
+            letter: DriveLetter,
+            prompter: &dyn Prompter,
+        ) -> Result<(), MountError> {
+            self.drive.mount(letter, prompter).await
+        }
+
+        async fn unmount(&self) -> Result<(), MountError> {
+            self.drive.unmount().await
+        }
+
+        /// Never asked for, as the health never says `Lost`.
+        async fn reconnect(&self, _prompter: &dyn Prompter) -> Result<(), MountError> {
+            Ok(())
+        }
+
+        fn health(&self) -> watch::Receiver<Health> {
+            self.drive.health()
+        }
+
+        fn ram_status(&self) -> Option<watch::Receiver<RamStatus>> {
+            Some(self.status.clone())
         }
     }
 

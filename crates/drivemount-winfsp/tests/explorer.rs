@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 use drivemount_vfs::{
     ConnectError, Connector, DriveLetter, MountBackend, Prompter, RemoteFs, async_trait,
 };
-use drivemount_winfsp::{VolumeConfig, WinFspBackend};
+use drivemount_winfsp::{Caching, VolumeConfig, WinFspBackend};
 use support::{Probe, TrustOnce, free_letter, unique_slug};
 use tokio::runtime::Runtime;
 
@@ -185,7 +185,10 @@ fn backend(label: &str) -> WinFspBackend<OnProbe> {
             label: label.to_owned(),
             file_system_name: "DM-SFTP".to_owned(),
             op_timeout: Duration::from_secs(30),
-            cache_ttl: Duration::from_secs(5),
+            caching: Caching::Server {
+                ttl: Duration::from_secs(5),
+            },
+            network_drive: true,
             threads: 0,
             read_only: false,
         },

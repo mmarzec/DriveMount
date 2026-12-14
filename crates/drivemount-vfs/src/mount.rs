@@ -47,8 +47,17 @@ pub enum Health {
     Lost(String),
 }
 
+/// What a mounted RAM disk says about itself (spec §5.4), for the questions of spec §7.4.4 and the
+/// connection page. Loading and saving progress and the time of the last save come with M5-07/08.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct RamStatus {
+    /// Whether anything is on the disk: a file or folder, even an empty one. Unmounting a disk in
+    /// mode *None* that holds data asks first (FR-RAM-04).
+    pub holds_data: bool,
+}
+
 /// A mount the manager can start and stop. There are two kinds: a WinFsp drive hosting a
-/// [`RemoteFs`](crate::RemoteFs) (SFTP, NFS), and a native Windows mapping (SMB, M3).
+/// [`RemoteFs`](crate::RemoteFs) (SFTP, NFS, RAM), and a native Windows mapping (SMB, M3).
 #[async_trait]
 pub trait MountBackend: Send + Sync + 'static {
     /// Connects and makes the drive appear on `letter`.
@@ -89,6 +98,11 @@ pub trait MountBackend: Send + Sync + 'static {
     /// the connection is back. The default is `false`.
     fn reconnects_itself(&self) -> bool {
         false
+    }
+
+    /// Follows what a mounted RAM disk holds. `None` for every other drive, and before the mount.
+    fn ram_status(&self) -> Option<watch::Receiver<RamStatus>> {
+        None
     }
 
     /// Takes what the user asked to remember during [`mount`](Self::mount), for the manager to store

@@ -1,0 +1,429 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! A RAM disk through the manager and the real factory, onto a real drive (M5-05): the `fsx`-style
+//! exerciser as a local disk and as a network drive (FR-RAM-09), 100,000 small files in one folder
+//! at a steady rate (spec §5.11: no `CachedFs`), a full disk (FR-RAM-02), and the process's memory
+//! after an unmount (FR-RAM-10). These need WinFsp, and tell Explorer about their drives.
+//!
+//! ```text
+//! cargo test -p drivemount --test ram_drive -- --ignored --test-threads=1
+//! ```
+
+#![cfg(windows)]
+#![allow(unsafe_code)]
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+/// The `fsx`-style exerciser of `drivemount-winfsp`'s tests, which needs only `std` and `windows`.
+#[path = "../../../crates/drivemount-winfsp/tests/support/exerciser.rs"]
+mod exerciser;
+
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
+use drivemount_app::backend::{DriveFactory, SystemDriveLetters, SystemRamDisks};
+use drivemount_core::config::{Config, ConfigStore};
+use drivemount_core::manager::{ManagerParts, MountEvent, MountManager, MountState};
+use drivemount_core::profile::{Profile, Protocol, RamProfile};
+use drivemount_vfs::{
+    DriveLetter, HostKeyDecision, HostKeyRequest, KbdIntRequest, LoginAnswer, LoginRequest,
+    MemorySecretStore, Prompter, Remember, Secret, SecretRequest, SecretStore, async_trait,
+};
+use drivemount_win::drives::is_letter_free;
+use tempfile::TempDir;
+use tokio::sync::broadcast;
+use tokio::time::timeout;
+use uuid::Uuid;
+use windows::Win32::Storage::FileSystem::{
+    GetDiskFreeSpaceExW, GetDriveTypeW, GetVolumeInformationW,
+};
+use windows::Win32::System::ProcessStatus::{
+    K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
+};
+use windows::Win32::System::Threading::GetCurrentProcess;
+use windows::core::PCWSTR;
+
+const PATIENCE: Duration = Duration::from_secs(60);
+const MIB: u64 = 1024 * 1024;
+
+/// `GetDriveTypeW`'s answers.
+const DRIVE_FIXED: u32 = 3;
+const DRIVE_REMOTE: u32 = 4;
+/// `ERROR_DISK_FULL`.
+const DISK_FULL: i32 = 112;
+
+/// A RAM disk asks nothing.
+struct NoPrompts;
+
+#[async_trait]
+impl Prompter for NoPrompts {
+    async fn secret(&self, _: SecretRequest) -> Option<(Secret<String>, Remember)> {
+        panic!("a RAM disk asked for a secret");
+    }
+
+    async fn login(&self, _: LoginRequest) -> Option<LoginAnswer> {
+        panic!("a RAM disk asked for a login");
+    }
+
+    async fn keyboard_interactive(&self, _: KbdIntRequest) -> Option<Vec<Secret<String>>> {
+        panic!("a RAM disk asked for answers");
+    }
+
+    async fn host_key(&self, _: HostKeyRequest) -> HostKeyDecision {
+        panic!("a RAM disk asked about a host key");
+    }
+}
+
+/// One test at a time: the memory test measures the whole process.
+static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+
+fn ram_disk(name: &str, size_mib: u64, network_drive: bool) -> Profile {
+    let mut ram = RamProfile::new(size_mib);
+    ram.network_drive = network_drive;
+    Profile::new(name, Protocol::Ram(ram))
+}
+
+struct World {
+    _folder: TempDir,
+    secrets: Arc<MemorySecretStore>,
+    manager: MountManager,
+    events: broadcast::Receiver<MountEvent>,
+    _turn: MutexGuard<'static, ()>,
+}
+
+fn world(profiles: Vec<Profile>) -> World {
+    let turn = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+    let folder = TempDir::new().unwrap();
+    let mut store = ConfigStore::open(folder.path().join("config.toml"));
+    store
+        .save(&Config {
+            profiles,
+            ..Config::default()
+        })
+        .unwrap();
+    let secrets = Arc::new(MemorySecretStore::new());
+    let manager = MountManager::new(ManagerParts {
+        store,
+        factory: Arc::new(DriveFactory::new(
+            Arc::clone(&secrets) as Arc<dyn SecretStore>,
+            folder.path().join("known_hosts"),
+        )),
+        secrets: Arc::clone(&secrets) as Arc<dyn SecretStore>,
+        letters: Arc::new(SystemDriveLetters),
+        ram: Arc::new(SystemRamDisks),
+        prompter: Arc::new(NoPrompts),
+    });
+    let events = manager.subscribe();
+    World {
+        _folder: folder,
+        secrets,
+        manager,
+        events,
+        _turn: turn,
+    }
+}
+
+impl World {
+    async fn next_event(&mut self) -> MountEvent {
+        timeout(PATIENCE, self.events.recv())
+            .await
+            .expect("no event came")
+            .expect("the event channel broke")
+    }
+
+    async fn mounted(&mut self, id: Uuid) -> DriveLetter {
+        self.manager.mount(id).await.unwrap();
+        assert_eq!(self.next_event().await.state, MountState::Connecting);
+        let mounted = self.next_event().await;
+        assert_eq!(mounted.state, MountState::Mounted, "{mounted:?}");
+        let letter = mounted.detail.unwrap().letter;
+        assert!(
+            !is_letter_free(letter).unwrap(),
+            "the drive is really there"
+        );
+        letter
+    }
+
+    async fn unmounted(&mut self, id: Uuid) {
+        self.manager.unmount(id).await;
+        assert_eq!(self.next_event().await.state, MountState::Unmounting);
+        assert_eq!(self.next_event().await.state, MountState::Disconnected);
+    }
+}
+
+fn root(letter: DriveLetter) -> PathBuf {
+    PathBuf::from(format!(r"{letter}\"))
+}
+
+fn wide(path: &Path) -> Vec<u16> {
+    path.as_os_str()
+        .to_string_lossy()
+        .encode_utf16()
+        .chain([0])
+        .collect()
+}
+
+fn drive_type(letter: DriveLetter) -> u32 {
+    let root = wide(&root(letter));
+    // SAFETY: `root` is a NUL-terminated string that outlives the call.
+    unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) }
+}
+
+/// The volume label and the file system's name.
+fn volume(letter: DriveLetter) -> (String, String) {
+    let root = wide(&root(letter));
+    let (mut label, mut file_system) = ([0_u16; 64], [0_u16; 64]);
+    // SAFETY: `root` is NUL-terminated, and both buffers outlive the call, which writes within them.
+    unsafe {
+        GetVolumeInformationW(
+            PCWSTR(root.as_ptr()),
+            Some(&mut label),
+            None,
+            None,
+            None,
+            Some(&mut file_system),
+        )
+        .unwrap();
+    }
+    let text = |buffer: &[u16]| {
+        let end = buffer.iter().position(|&unit| unit == 0).unwrap_or(0);
+        String::from_utf16_lossy(&buffer[..end])
+    };
+    (text(&label), text(&file_system))
+}
+
+/// The drive's size and its free bytes, as Explorer is told them.
+fn space(letter: DriveLetter) -> (u64, u64) {
+    let root = wide(&root(letter));
+    let (mut free, mut total) = (0, 0);
+    // SAFETY: `root` is NUL-terminated, and both outputs outlive the call.
+    unsafe {
+        GetDiskFreeSpaceExW(
+            PCWSTR(root.as_ptr()),
+            Some(&raw mut free),
+            Some(&raw mut total),
+            None,
+        )
+        .unwrap();
+    }
+    (total, free)
+}
+
+/// This process's committed private memory, in bytes.
+fn private_bytes() -> u64 {
+    let mut counters = PROCESS_MEMORY_COUNTERS_EX {
+        cb: u32::try_from(size_of::<PROCESS_MEMORY_COUNTERS_EX>()).unwrap(),
+        ..Default::default()
+    };
+    // SAFETY: the EX struct starts with the plain one, and `cb` says which it is.
+    unsafe {
+        K32GetProcessMemoryInfo(
+            GetCurrentProcess(),
+            (&raw mut counters).cast::<PROCESS_MEMORY_COUNTERS>(),
+            counters.cb,
+        )
+        .ok()
+        .unwrap();
+    }
+    counters.PrivateUsage as u64
+}
+
+/// Plan M5-05: `fsx` 10,000 operations on a RAM drive, as a local disk and as a network drive, with
+/// what each looks like to Windows (FR-RAM-09). The next mount is a new, empty disk (mode *None*).
+async fn fsx_on(network_drive: bool) {
+    let ops = exerciser::from_env("FSX_OPS", exerciser::DEFAULT_OPS);
+    let seed = exerciser::from_env("FSX_SEED", exerciser::DEFAULT_SEED);
+    let name = if network_drive {
+        "RAM net M5-05"
+    } else {
+        "RAM M5-05"
+    };
+    let saved = ram_disk(name, 256, network_drive);
+    let id = saved.id;
+    let mut world = world(vec![saved]);
+
+    let letter = world.mounted(id).await;
+    let expected_type = if network_drive {
+        DRIVE_REMOTE
+    } else {
+        DRIVE_FIXED
+    };
+    assert_eq!(drive_type(letter), expected_type);
+    assert_eq!(volume(letter), (name.to_owned(), "DM-RAM".to_owned()));
+    let mut status = world.manager.ram_status(id).expect("a RAM disk");
+    assert!(!status.borrow_and_update().holds_data);
+
+    let file = root(letter).join("fsx").join("fsx");
+    let start = Instant::now();
+    let copy = tokio::task::block_in_place(|| {
+        fs::create_dir(file.parent().unwrap()).unwrap();
+        // The exerciser reads the whole file through a new handle now and then, and checks it.
+        exerciser::run(&file, ops, seed, &mut |_, _| {})
+    });
+    println!(
+        "{ops} operations with seed {seed:#x} in {:?}, the file {} bytes at the end",
+        start.elapsed(),
+        copy.len()
+    );
+    assert!(status.borrow_and_update().holds_data);
+    assert_eq!(
+        tokio::task::block_in_place(|| fs::read(&file).unwrap()),
+        copy
+    );
+    world.unmounted(id).await;
+    assert!(is_letter_free(letter).unwrap(), "the drive is really gone");
+
+    // Mode *None*: a new mount is a new disk.
+    let letter = world.mounted(id).await;
+    let entries = tokio::task::block_in_place(|| fs::read_dir(root(letter)).unwrap().count());
+    assert_eq!(entries, 0, "the next mount starts empty");
+    world.unmounted(id).await;
+    assert!(world.secrets.is_empty(), "a RAM disk keeps no secret");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs WinFsp"]
+async fn fsx_on_a_local_ram_disk_loses_nothing() {
+    fsx_on(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs WinFsp"]
+async fn fsx_on_a_ram_disk_shown_as_a_network_drive_loses_nothing() {
+    fsx_on(true).await;
+}
+
+/// Plan M5-05: 100,000 files of 1 KiB in one folder, created through the drive at a steady rate.
+/// M5-01 found `CachedFs`'s name indexes made this quadratic: it never finished.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs WinFsp; takes a minute or two"]
+async fn a_hundred_thousand_small_files_go_into_one_folder_at_a_steady_rate() {
+    const FILES: usize = 100_000;
+    const BATCH: usize = 10_000;
+    let saved = ram_disk("RAM files M5-05", 512, false);
+    let id = saved.id;
+    let mut world = world(vec![saved]);
+    let letter = world.mounted(id).await;
+    let folder = root(letter).join("many");
+
+    let batches = tokio::task::block_in_place(|| {
+        fs::create_dir(&folder).unwrap();
+        let data = [0x5A_u8; 1024];
+        let mut batches = Vec::new();
+        for batch in 0..FILES / BATCH {
+            let start = Instant::now();
+            for index in batch * BATCH..(batch + 1) * BATCH {
+                fs::write(folder.join(format!("file-{index:06}.txt")), data).unwrap();
+            }
+            batches.push(start.elapsed());
+        }
+        batches
+    });
+    let rates: Vec<u64> = batches
+        .iter()
+        .map(|took| (BATCH as f64 / took.as_secs_f64()) as u64)
+        .collect();
+    println!("files a second, by 10,000: {rates:?}");
+    let (first, last) = (rates[0], rates[rates.len() - 1]);
+    assert!(
+        last * 2 >= first,
+        "the last 10,000 went at {last}/s, the first at {first}/s"
+    );
+
+    tokio::task::block_in_place(|| {
+        assert_eq!(fs::read_dir(&folder).unwrap().count(), FILES);
+        assert_eq!(
+            fs::read(folder.join("FILE-099999.TXT")).unwrap(),
+            [0x5A; 1024]
+        );
+    });
+    world.unmounted(id).await;
+}
+
+/// FR-RAM-02 through a drive: Explorer's size and free space are the disk's, and a write past the
+/// size fails as *disk full*.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs WinFsp"]
+async fn a_full_disk_says_so_and_explorer_sees_its_size() {
+    let saved = ram_disk("RAM full M5-05", 16, false);
+    let id = saved.id;
+    let mut world = world(vec![saved]);
+    let letter = world.mounted(id).await;
+
+    let (total, free) = space(letter);
+    assert_eq!(total, 16 * MIB);
+    assert_eq!(free, 16 * MIB, "nothing used yet");
+
+    let refused = tokio::task::block_in_place(|| {
+        let mut file = File::create(root(letter).join("big")).unwrap();
+        let block = vec![0xA5_u8; MIB as usize];
+        let mut refused = None;
+        for _ in 0..32 {
+            if let Err(error) = file.write_all(&block).and_then(|()| file.sync_all()) {
+                refused = Some(error);
+                break;
+            }
+        }
+        refused
+    });
+    let refused = refused.expect("32 MiB went onto a 16 MiB disk");
+    assert_eq!(refused.raw_os_error(), Some(DISK_FULL), "{refused}");
+    let (_, free) = space(letter);
+    assert!(free < MIB, "{free} bytes free");
+
+    tokio::task::block_in_place(|| fs::remove_file(root(letter).join("big")).unwrap());
+    world.unmounted(id).await;
+}
+
+/// FR-RAM-10: the memory goes back to Windows within a second of the unmount.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs WinFsp and 1 GiB of memory"]
+async fn the_memory_goes_back_within_a_second_of_the_unmount() {
+    const DATA: u64 = 1024 * MIB;
+    let saved = ram_disk("RAM memory M5-05", 1100, false);
+    let id = saved.id;
+    let mut world = world(vec![saved]);
+    let before = private_bytes();
+    let letter = world.mounted(id).await;
+
+    tokio::task::block_in_place(|| {
+        let mut file = File::create(root(letter).join("data")).unwrap();
+        let mut block = vec![0_u8; MIB as usize];
+        for index in 0..DATA / MIB {
+            block.fill(u8::try_from(index % 251).unwrap() + 1);
+            file.write_all(&block).unwrap();
+        }
+        // Out of Windows' cache and into the disk.
+        file.sync_all().unwrap();
+    });
+    let full = private_bytes();
+    println!(
+        "private memory: {} MiB before, {} MiB with 1 GiB on the disk",
+        before / MIB,
+        full / MIB
+    );
+    assert!(
+        full >= before + DATA * 9 / 10,
+        "the data is in this process"
+    );
+
+    world.unmounted(id).await;
+    let unmounted = Instant::now();
+    let mut after = private_bytes();
+    while after > before + DATA / 10 && unmounted.elapsed() < Duration::from_secs(1) {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        after = private_bytes();
+    }
+    println!(
+        "{} MiB {:?} after the unmount",
+        after / MIB,
+        unmounted.elapsed()
+    );
+    assert!(
+        after <= before + DATA / 10,
+        "{} MiB still held a second after the unmount",
+        (after - before) / MIB
+    );
+}

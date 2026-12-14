@@ -6,6 +6,7 @@
 mod dialog;
 mod external;
 mod lifecycle;
+mod ram;
 mod toasts;
 mod tray;
 
@@ -107,6 +108,16 @@ impl Fixture {
 
     fn press(&self, label: &str) {
         self.labelled(label)
+            .unwrap_or_else(|| panic!("nothing is labelled {label}"))
+            .invoke_accessible_default_action();
+    }
+
+    /// Presses the last of several things with this label, as a question's button that a toolbar
+    /// button shares its name with.
+    fn press_last(&self, label: &str) {
+        self.make_what_appeared();
+        ElementHandle::find_by_accessible_label(self.ui.window(), label)
+            .last()
             .unwrap_or_else(|| panic!("nothing is labelled {label}"))
             .invoke_accessible_default_action();
     }
