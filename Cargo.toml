@@ -96,6 +96,9 @@ tracing-appender = "=0.2.5"
 # costs about as much as NFR-PERF-03 has to spare.
 tracing-subscriber = { version = "=0.3.23", default-features = false, features = ["fmt", "std"] }
 
+# RAM disk images (ADR-0006): CRC32C with the CPU's instruction where it has one.
+crc32c = "=0.6.9"
+
 # Errors, and async in dyn traits (ADR-0001). anyhow is for apps/drivemount only.
 anyhow = "=1.0.104"
 async-trait = "=0.1.92"

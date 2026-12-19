@@ -179,6 +179,17 @@ impl Pages {
         }
     }
 
+    /// Adds page `index`, which must be past every page held and no longer than [`PAGE_SIZE`]: for
+    /// building a file's data from an image, in order.
+    pub(crate) fn push(&mut self, index: u64, page: Arc<[u8]>) {
+        self.bytes += page.len() as u64;
+        if index == 0 {
+            self.first = Some(page);
+        } else {
+            Arc::make_mut(self.rest.get_or_insert_default()).insert(index, page);
+        }
+    }
+
     /// The pages, in order, as (offset in the file, bytes).
     pub(crate) fn runs(&self) -> impl Iterator<Item = (u64, &[u8])> {
         self.range(0, u64::MAX)

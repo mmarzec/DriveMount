@@ -120,6 +120,9 @@ impl RamFs {
         let mut inos = vec![ROOT];
         for entry in snapshot.entries().iter().skip(1) {
             let parent = *inos.get(entry.parent()).ok_or_else(corrupt)?;
+            if state.dir_mut(parent)?.entries.contains_key(entry.name()) {
+                return Err(FsError::Exists);
+            }
             let body = match entry.pages() {
                 Some(pages) => Body::File(File {
                     size: entry.attr().size,
@@ -249,7 +252,8 @@ fn corrupt() -> FsError {
     FsError::Other("RamFs: dangling node".to_owned())
 }
 
-fn entry_cost(name: &str) -> u64 {
+/// What an entry named `name` counts against the size limit: [`ENTRY_COST`] and the name's bytes.
+pub(crate) fn entry_cost(name: &str) -> u64 {
     ENTRY_COST + name.len() as u64
 }
 

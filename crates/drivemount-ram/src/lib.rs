@@ -32,11 +32,18 @@
 #![deny(missing_docs)]
 
 mod connector;
+mod files;
 mod fs;
+mod image;
 mod pages;
 mod snapshot;
 
 pub use connector::RamConnector;
+pub use files::{ImageFiles, Replace};
 pub use fs::{ENTRY_COST, RamFs};
+pub use image::{
+    IMAGE_VERSION, ImageError, ImageHeader, ImageInfo, ImageMeta, Loaded, Progress, read_image,
+    read_image_info, write_image,
+};
 pub use pages::PAGE_SIZE;
 pub use snapshot::{Snapshot, SnapshotEntry};

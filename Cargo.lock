@@ -1042,6 +1042,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "crc32c"
+version = "0.6.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7f132a176423ee852e8f0a35d43088d1850966b50745be818a88b76f64b1c6cb"
+dependencies = [
+ "rustc_version",
+]
+
+[[package]]
 name = "crc32fast"
 version = "1.5.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1422,8 +1431,11 @@ version = "0.3.0"
 dependencies = [
  "async-trait",
  "bytes",
+ "crc32c",
  "drivemount-vfs",
  "proptest",
+ "tempfile",
+ "thiserror 2.0.21",
  "tokio",
 ]
 

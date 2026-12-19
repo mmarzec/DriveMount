@@ -16,10 +16,13 @@ workspace = true
 drivemount-vfs = { workspace = true }
 async-trait = { workspace = true }
 bytes = { workspace = true }
+crc32c = { workspace = true }
+thiserror = { workspace = true }
 # For the status watch (`RamStatus`).
 tokio = { workspace = true }
 
 [dev-dependencies]
+tempfile = { workspace = true }
 drivemount-vfs = { workspace = true, features = ["testing"] }
 proptest = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }

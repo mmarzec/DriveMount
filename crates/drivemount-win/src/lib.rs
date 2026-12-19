@@ -13,6 +13,7 @@
 pub mod credentials;
 pub mod drives;
 pub mod events;
+pub mod files;
 pub mod instance;
 pub mod memory;
 pub mod process;
