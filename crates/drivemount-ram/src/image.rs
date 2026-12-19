@@ -18,7 +18,9 @@
 
 use std::io::{self, ErrorKind, Read, Write};
 use std::ops::ControlFlow;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, mpsc};
+use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use drivemount_vfs::{Attr, FileKind, FsError};
@@ -341,6 +343,64 @@ pub fn write_image<W: Write>(
     Ok(length)
 }
 
+/// Loads with at least this much data get [`Fresh`] pages from helpers.
+const HELP_FROM: u64 = 64 << 20;
+/// How many helpers make pages, and how many pages each may be ahead.
+const HELPERS: usize = 2;
+const AHEAD: usize = 128;
+
+/// New pages for a load. A page new to the process costs its page faults, which on Windows made
+/// four fifths of a 4 GiB load (2.2 s of 3.7 s, M5-07); for a big load, helper threads make and
+/// touch full pages ahead, so the faults are paid while the reader reads and checks.
+struct Fresh {
+    made: Option<mpsc::Receiver<Arc<[u8]>>>,
+}
+
+impl Fresh {
+    /// Helpers for `total` bytes of data, which stop when they have made that many pages or this
+    /// goes; none for a small load.
+    fn start<'scope>(scope: &'scope thread::Scope<'scope, '_>, total: u64) -> Self {
+        if total < HELP_FROM {
+            return Self { made: None };
+        }
+        let (send, made) = mpsc::sync_channel(AHEAD * HELPERS);
+        let left = Arc::new(AtomicU64::new(total / PAGE_SIZE));
+        for _ in 0..HELPERS {
+            let (send, left) = (send.clone(), Arc::clone(&left));
+            scope.spawn(move || {
+                while left
+                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+                    .is_ok()
+                {
+                    if send.send(zeroed(PAGE_SIZE as usize)).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        Self { made: Some(made) }
+    }
+
+    /// A page of `len` zeros with no other owner: a made one when it is a full page.
+    fn page(&self, len: usize) -> Arc<[u8]> {
+        if len == PAGE_SIZE as usize
+            && let Some(page) = self.made.as_ref().and_then(|made| made.recv().ok())
+        {
+            return page;
+        }
+        zeroed(len)
+    }
+}
+
+/// What new pages are copied from: a `memcpy`, fast in every build, where filling with zeros
+/// byte by byte is not in a debug one.
+static ZEROS: [u8; PAGE_SIZE as usize] = [0; PAGE_SIZE as usize];
+
+/// `len` zeros, at most a page, in a page of their own.
+fn zeroed(len: usize) -> Arc<[u8]> {
+    Arc::from(&ZEROS[..len])
+}
+
 /// Checksums what is read through it.
 struct Checking<R> {
     inner: R,
@@ -571,46 +631,53 @@ pub fn read_image<R: Read>(
     if progress(Progress { done, total }).is_break() {
         return Err(ImageError::Cancelled);
     }
-    while done < total {
-        let id = input.u64()?;
-        if id < next_file {
-            return Err(damaged(format!("file {id}'s data is out of order")));
-        }
-        next_file = id + 1;
-        let entry = usize::try_from(id).ok().and_then(|id| tree.get(id));
-        let (Some(entry), Some(Some(file))) = (
-            entry,
-            usize::try_from(id).ok().and_then(|id| pages.get_mut(id)),
-        ) else {
-            return Err(damaged(format!("data for {id}, which is not a file")));
-        };
-        let runs = input.u32()?;
-        let mut next_page = 0u64;
-        for _ in 0..runs {
-            let offset = input.u64()?;
-            let len = u64::from(input.u32()?);
-            let index = offset / PAGE_SIZE;
-            let fits = offset % PAGE_SIZE == 0
-                && (1..=PAGE_SIZE).contains(&len)
-                && index >= next_page
-                && offset + len <= entry.attr.size
-                && done + len <= total;
-            if !fits {
-                return Err(damaged(format!(
-                    "file {id} has a run of {len} bytes at {offset}"
-                )));
+    thread::scope(|scope| {
+        let fresh = Fresh::start(scope, total);
+        while done < total {
+            let id = input.u64()?;
+            if id < next_file {
+                return Err(damaged(format!("file {id}'s data is out of order")));
             }
-            next_page = index + 1;
-            // At most a page.
-            let mut page = vec![0u8; len as usize];
-            input.fill(&mut page)?;
-            file.push(index, Arc::from(page));
-            done += len;
-            if progress(Progress { done, total }).is_break() {
-                return Err(ImageError::Cancelled);
+            next_file = id + 1;
+            let entry = usize::try_from(id).ok().and_then(|id| tree.get(id));
+            let (Some(entry), Some(Some(file))) = (
+                entry,
+                usize::try_from(id).ok().and_then(|id| pages.get_mut(id)),
+            ) else {
+                return Err(damaged(format!("data for {id}, which is not a file")));
+            };
+            let runs = input.u32()?;
+            let mut next_page = 0u64;
+            for _ in 0..runs {
+                let offset = input.u64()?;
+                let len = u64::from(input.u32()?);
+                let index = offset / PAGE_SIZE;
+                let fits = offset % PAGE_SIZE == 0
+                    && (1..=PAGE_SIZE).contains(&len)
+                    && index >= next_page
+                    && offset + len <= entry.attr.size
+                    && done + len <= total;
+                if !fits {
+                    return Err(damaged(format!(
+                        "file {id} has a run of {len} bytes at {offset}"
+                    )));
+                }
+                next_page = index + 1;
+                // At most a page, read where it stays: one copy.
+                let mut page = fresh.page(len as usize);
+                let Some(bytes) = Arc::get_mut(&mut page) else {
+                    unreachable!("a page just made has no other owner");
+                };
+                input.fill(bytes)?;
+                file.push(index, page);
+                done += len;
+                if progress(Progress { done, total }).is_break() {
+                    return Err(ImageError::Cancelled);
+                }
             }
         }
-    }
+        Ok(())
+    })?;
 
     let (crc, length) = (input.crc, input.len + TRAILER_LEN as u64);
     let mut trailer = [0u8; TRAILER_LEN];

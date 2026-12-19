@@ -332,6 +332,37 @@ async fn progress_counts_up_to_the_data_and_can_stop_loading() {
     assert!(matches!(cancelled, Err(ImageError::Cancelled)));
 }
 
+/// A load of 64 MiB or more takes its full pages from helper threads: what comes back is the same,
+/// short pages included, and a cancel part-way stops them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_big_load_comes_back_the_same_and_can_be_stopped() {
+    let fs = RamFs::new(GIB);
+    let page = PAGE_SIZE as usize;
+    for file in 0..20u8 {
+        // 4 MiB and a bit: every file ends in a short page.
+        let data: Vec<u8> = (0..64 * page + 100 + usize::from(file))
+            .map(|i| (i % 251) as u8 ^ file | 1)
+            .collect();
+        put(&fs, &format!("/f{file}"), 0, &data).await;
+    }
+    let loaded = tokio::task::block_in_place(|| round_trip(&fs));
+    assert_eq!(seen(&loaded.snapshot()).len(), 21);
+
+    let bytes = image(&fs);
+    let mut calls = 0;
+    let cancelled = tokio::task::block_in_place(|| {
+        read_image(&bytes[..], GIB, |_| {
+            calls += 1;
+            if calls == 500 {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        })
+    });
+    assert!(matches!(cancelled, Err(ImageError::Cancelled)));
+}
+
 /// A disk with something in every part of an image.
 async fn sample() -> RamFs {
     let fs = RamFs::new(64 << 20);
