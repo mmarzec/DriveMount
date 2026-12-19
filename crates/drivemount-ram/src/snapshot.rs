@@ -3,6 +3,7 @@
 //! A copy of a [`RamFs`](crate::RamFs) tree at one moment, sharing its file data.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use drivemount_vfs::Attr;
 
@@ -17,11 +18,23 @@ use crate::pages::Pages;
 pub struct Snapshot {
     changes: u64,
     entries: Vec<SnapshotEntry>,
+    held: Duration,
 }
 
 impl Snapshot {
-    pub(crate) fn new(changes: u64, entries: Vec<SnapshotEntry>) -> Self {
-        Self { changes, entries }
+    pub(crate) fn new(changes: u64, entries: Vec<SnapshotEntry>, held: Duration) -> Self {
+        Self {
+            changes,
+            entries,
+            held,
+        }
+    }
+
+    /// How long taking it held the file system's lock, which held writes up for as long: a pointer
+    /// per 256 entries is copied under it, and the tree is read after (spec §5.11, FR-RAM-05).
+    #[must_use]
+    pub fn held_lock_for(&self) -> Duration {
+        self.held
     }
 
     /// [`RamFs::changes`](crate::RamFs::changes) when the snapshot was taken. A save made from it

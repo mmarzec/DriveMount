@@ -4,7 +4,9 @@
 //! has (plan M5-03: the M5-01 speed numbers hold). Through a drive, each call also pays the trip
 //! from the kernel and the adapter, which this leaves out.
 //!
-//! `cargo run --release -p drivemount-ram --example ops -- ram` (or `mem` for `MemFs`)
+//! `cargo run --release -p drivemount-ram --example ops -- ram` (or `mem` for `MemFs`), and
+//! `-- snapshot` for how long a snapshot holds the lock with 100,100 entries (M5-07: under 1 ms),
+//! and the longest a write waits meanwhile.
 
 #![allow(clippy::unwrap_used)]
 
@@ -165,6 +167,69 @@ async fn bench(name: &str, fs: Arc<dyn RemoteFs>) {
     }
 }
 
+/// 100 folders of 1,000 1 KiB files, snapshots taken while a writer rewrites a file in a loop:
+/// how long each held the lock, how long it took in all, and the writer's longest call.
+async fn snapshots() {
+    let fs = Arc::new(RamFs::new(8 << 30));
+    let data = Bytes::from(vec![1u8; 1024]);
+    for d in 0..100 {
+        let dir = format!("/d{d}");
+        fs.mkdir(&path(&dir)).await.unwrap();
+        for i in 0..1_000 {
+            let handle = fs
+                .open(
+                    &path(&format!("{dir}/f{i}")),
+                    OpenMode::write(Disposition::CreateNew),
+                )
+                .await
+                .unwrap();
+            fs.write(&handle, 0, data.clone()).await.unwrap();
+            fs.close(handle).await.unwrap();
+        }
+    }
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let writer = {
+        let (fs, stop) = (Arc::clone(&fs), Arc::clone(&stop));
+        tokio::spawn(async move {
+            let handle = fs
+                .open(&path("/d0/f0"), OpenMode::write(Disposition::OpenExisting))
+                .await
+                .unwrap();
+            let mut longest = std::time::Duration::ZERO;
+            let mut writes = 0u64;
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                let started = Instant::now();
+                fs.write(&handle, 0, Bytes::from_static(b"x"))
+                    .await
+                    .unwrap();
+                longest = longest.max(started.elapsed());
+                writes += 1;
+                tokio::task::yield_now().await;
+            }
+            (longest, writes)
+        })
+    };
+    let mut held = Vec::new();
+    let mut took = Vec::new();
+    for _ in 0..20 {
+        let started = Instant::now();
+        let snapshot = fs.snapshot();
+        took.push(started.elapsed());
+        held.push(snapshot.held_lock_for());
+        assert_eq!(snapshot.entries().len(), 100_101);
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let (longest, writes) = writer.await.unwrap();
+    held.sort();
+    took.sort();
+    println!(
+        "snapshot of 100,101 entries, 20 runs: lock held median {:?}, max {:?}; whole snapshot median {:?}, max {:?}",
+        held[10], held[19], took[10], took[19]
+    );
+    println!("  a write in a loop meanwhile: {writes} writes, the longest {longest:?}");
+}
+
 #[tokio::main(flavor = "multi_thread", worker_threads = 8)]
 async fn main() {
     // One file system per process: the one run second inherits the first one's freed heap and
@@ -172,6 +237,7 @@ async fn main() {
     match std::env::args().nth(1).as_deref() {
         Some("ram") => bench("RamFs", Arc::new(RamFs::new(8 << 30))).await,
         Some("mem") => bench("MemFs", Arc::new(MemFs::new())).await,
-        _ => eprintln!("ops ram|mem"),
+        Some("snapshot") => snapshots().await,
+        _ => eprintln!("ops ram|mem|snapshot"),
     }
 }

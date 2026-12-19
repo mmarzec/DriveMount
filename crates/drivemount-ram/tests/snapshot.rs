@@ -369,3 +369,36 @@ async fn a_snapshot_of_100_000_files_is_quick() {
     // Generous, for debug builds and busy CI runners; the release build's time is in PROGRESS.md.
     assert!(took < Duration::from_secs(2), "took {took:?}");
 }
+
+/// FR-RAM-05: file operations wait only while a snapshot is taken, under 1 ms. The tree is read
+/// after the lock has gone; under it, only a pointer per 256 entries is copied. Even a debug build
+/// does that in microseconds for 100,000 entries: the best of five rules out a descheduled run.
+#[tokio::test]
+async fn a_snapshot_of_100_000_entries_holds_the_lock_under_a_millisecond() {
+    let fs = RamFs::new(1 << 30);
+    for d in 0..100 {
+        fs.mkdir(&path(&format!("/d{d}"))).await.unwrap();
+        for i in 0..1_000 {
+            let handle = fs
+                .open(
+                    &path(&format!("/d{d}/f{i}")),
+                    OpenMode::write(Disposition::CreateNew),
+                )
+                .await
+                .unwrap();
+            fs.close(handle).await.unwrap();
+        }
+    }
+    let best = (0..5)
+        .map(|_| {
+            let snapshot = fs.snapshot();
+            assert_eq!(snapshot.entries().len(), 100_101);
+            snapshot.held_lock_for()
+        })
+        .min()
+        .unwrap();
+    assert!(
+        best < Duration::from_millis(1),
+        "held the lock for {best:?}"
+    );
+}

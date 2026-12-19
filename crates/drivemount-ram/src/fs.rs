@@ -7,7 +7,7 @@ use std::hash::{BuildHasher, Hasher};
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 use async_trait::async_trait;
 use bytes::{Bytes, BytesMut};
@@ -128,7 +128,7 @@ impl RamFs {
                     size: entry.attr().size,
                     pages: pages.clone(),
                 }),
-                None => Body::Dir(Box::default()),
+                None => Body::Dir,
             };
             let ino = state.link(parent, entry.name(), body)?;
             state.node_mut(ino)?.meta = Meta::of(&entry.attr());
@@ -184,7 +184,11 @@ impl RamFs {
     /// it.
     #[must_use]
     pub fn snapshot(&self) -> Snapshot {
-        self.state().snapshot()
+        let started = Instant::now();
+        let state = self.state();
+        let (chunks, changes) = (state.nodes.chunks.clone(), state.changes);
+        drop(state);
+        snapshot_of(&chunks, changes, started.elapsed())
     }
 
     /// The lock shared, for calls that change nothing: they run side by side.
@@ -293,11 +297,14 @@ impl Meta {
     }
 }
 
+#[derive(Clone)]
 struct File {
     size: u64,
     pages: Pages,
 }
 
+/// A directory's entries. Kept apart from its node, in [`State::dirs`], so that copying nodes for a
+/// snapshot never copies a directory's maps.
 #[derive(Default)]
 struct Dir {
     entries: HashMap<Arc<str>, Ino>,
@@ -305,16 +312,22 @@ struct Dir {
     names: NameIndex,
 }
 
+#[derive(Clone)]
 enum Body {
     File(File),
-    /// Boxed: a directory's maps are several times the size of a file's fields, and most nodes are
-    /// files.
-    Dir(Box<Dir>),
+    /// Its entries are in [`State::dirs`].
+    Dir,
 }
 
+#[derive(Clone)]
 struct Node {
     meta: Meta,
     body: Body,
+    /// The directory holding it, and its name there, which is the same string as the directory's
+    /// key: a snapshot rebuilds the tree from these, without the directories' maps. The root's
+    /// parent is itself and its name is empty. A removed file still open keeps where it was.
+    parent: Ino,
+    name: Arc<str>,
     /// Whether a directory holds it. A removed file lives on while handles are open on it.
     linked: bool,
     /// Handles open on it.
@@ -325,7 +338,7 @@ impl Node {
     fn attr(&self) -> Attr {
         let (kind, size) = match &self.body {
             Body::File(file) => (FileKind::File, file.size),
-            Body::Dir(_) => (FileKind::Dir, 0),
+            Body::Dir => (FileKind::Dir, 0),
         };
         Attr {
             kind,
@@ -339,8 +352,70 @@ impl Node {
     fn data_bytes(&self) -> u64 {
         match &self.body {
             Body::File(file) => file.pages.bytes(),
-            Body::Dir(_) => 0,
+            Body::Dir => 0,
         }
+    }
+}
+
+/// Nodes per chunk of [`Nodes`].
+const CHUNK: usize = 256;
+
+type Chunk = Vec<Option<Node>>;
+
+/// Every node, by its number, in chunks of [`CHUNK`] shared by copy-on-write: a snapshot takes
+/// the list of chunks under the lock, a pointer per 256 nodes, and reads them after it has let the
+/// lock go. A change to a node copies its chunk only while a snapshot still holds it.
+#[derive(Default)]
+struct Nodes {
+    chunks: Vec<Arc<Chunk>>,
+    /// Numbers given back, used again first, so the chunks stay full.
+    free: Vec<Ino>,
+    /// The numbers handed out so far.
+    next: Ino,
+}
+
+fn split(ino: Ino) -> (usize, usize) {
+    // A node number is below `chunks.len() * CHUNK`, which fits in memory.
+    ((ino / CHUNK as u64) as usize, (ino % CHUNK as u64) as usize)
+}
+
+impl Nodes {
+    fn get(&self, ino: Ino) -> Option<&Node> {
+        let (chunk, slot) = split(ino);
+        self.chunks.get(chunk)?.get(slot)?.as_ref()
+    }
+
+    fn get_mut(&mut self, ino: Ino) -> Option<&mut Node> {
+        let (chunk, slot) = split(ino);
+        Arc::make_mut(self.chunks.get_mut(chunk)?)
+            .get_mut(slot)?
+            .as_mut()
+    }
+
+    /// Adds `node` under a free number, and returns it.
+    fn insert(&mut self, node: Node) -> Ino {
+        let ino = self.free.pop().unwrap_or_else(|| {
+            let ino = self.next;
+            self.next += 1;
+            ino
+        });
+        let (chunk, slot) = split(ino);
+        if chunk == self.chunks.len() {
+            self.chunks.push(Arc::new(vec![None; CHUNK]));
+        }
+        if let Some(chunk) = self.chunks.get_mut(chunk) {
+            Arc::make_mut(chunk)[slot] = Some(node);
+        }
+        ino
+    }
+
+    fn remove(&mut self, ino: Ino) -> Option<Node> {
+        let (chunk, slot) = split(ino);
+        let node = Arc::make_mut(self.chunks.get_mut(chunk)?)
+            .get_mut(slot)?
+            .take()?;
+        self.free.push(ino);
+        Some(node)
     }
 }
 
@@ -351,9 +426,10 @@ struct OpenFile {
 }
 
 struct State {
-    nodes: HashMap<Ino, Node, Ids>,
+    nodes: Nodes,
+    /// Every directory's entries, by its node's number.
+    dirs: HashMap<Ino, Dir, Ids>,
     handles: HashMap<u64, OpenFile, Ids>,
-    next_ino: Ino,
     next_handle: u64,
     capacity: u64,
     used: u64,
@@ -364,14 +440,19 @@ impl State {
     fn new(capacity: u64) -> Self {
         let root = Node {
             meta: Meta::new(DIR_PERM),
-            body: Body::Dir(Box::default()),
+            body: Body::Dir,
+            parent: ROOT,
+            name: Arc::from(""),
             linked: true,
             open: 0,
         };
+        let mut nodes = Nodes::default();
+        let root = nodes.insert(root);
+        debug_assert_eq!(root, ROOT);
         Self {
-            nodes: HashMap::from_iter([(ROOT, root)]),
+            nodes,
+            dirs: HashMap::from_iter([(ROOT, Dir::default())]),
             handles: HashMap::default(),
-            next_ino: ROOT + 1,
             next_handle: 1,
             capacity,
             used: 0,
@@ -380,24 +461,25 @@ impl State {
     }
 
     fn node(&self, ino: Ino) -> FsResult<&Node> {
-        self.nodes.get(&ino).ok_or_else(corrupt)
+        self.nodes.get(ino).ok_or_else(corrupt)
     }
 
     fn node_mut(&mut self, ino: Ino) -> FsResult<&mut Node> {
-        self.nodes.get_mut(&ino).ok_or_else(corrupt)
+        self.nodes.get_mut(ino).ok_or_else(corrupt)
+    }
+
+    fn dir(&self, ino: Ino) -> FsResult<&Dir> {
+        self.dirs.get(&ino).ok_or_else(not_a_directory)
     }
 
     fn dir_mut(&mut self, ino: Ino) -> FsResult<&mut Dir> {
-        match &mut self.node_mut(ino)?.body {
-            Body::Dir(dir) => Ok(dir),
-            Body::File(_) => Err(not_a_directory()),
-        }
+        self.dirs.get_mut(&ino).ok_or_else(not_a_directory)
     }
 
     fn file_mut(&mut self, ino: Ino) -> FsResult<&mut File> {
         match &mut self.node_mut(ino)?.body {
             Body::File(file) => Ok(file),
-            Body::Dir(_) => Err(is_a_directory()),
+            Body::Dir => Err(is_a_directory()),
         }
     }
 
@@ -433,7 +515,7 @@ impl State {
             .filter(|name| !name.is_empty())
             .peekable();
         while let Some(name) = names.next() {
-            let Body::Dir(dir) = &self.node(ino)?.body else {
+            let Some(dir) = self.dirs.get(&ino) else {
                 return Err(FsError::PathNotFound);
             };
             ino = *dir.entries.get(name).ok_or(if names.peek().is_some() {
@@ -452,7 +534,7 @@ impl State {
             return Err(FsError::PermissionDenied);
         };
         match self.lookup(&parent) {
-            Ok(ino) if matches!(self.node(ino)?.body, Body::Dir(_)) => Ok((ino, name)),
+            Ok(ino) if matches!(self.node(ino)?.body, Body::Dir) => Ok((ino, name)),
             Ok(_) | Err(FsError::NotFound) => Err(FsError::PathNotFound),
             Err(error) => Err(error),
         }
@@ -462,30 +544,28 @@ impl State {
     fn link(&mut self, parent: Ino, name: &str, body: Body) -> FsResult<Ino> {
         let data = match &body {
             Body::File(file) => file.pages.bytes(),
-            Body::Dir(_) => 0,
+            Body::Dir => 0,
         };
+        if !self.dirs.contains_key(&parent) {
+            return Err(not_a_directory());
+        }
         self.reserve(entry_cost(name) + data)?;
-        let ino = self.next_ino;
-        let dir = match self.dir_mut(parent) {
-            Ok(dir) => dir,
-            Err(error) => {
-                self.release(entry_cost(name) + data);
-                return Err(error);
-            }
-        };
-        dir.entries.insert(name.into(), ino);
-        dir.names.insert(name);
-        self.next_ino += 1;
-        let node = Node {
-            meta: Meta::new(match body {
-                Body::File(_) => FILE_PERM,
-                Body::Dir(_) => DIR_PERM,
-            }),
+        let is_dir = matches!(body, Body::Dir);
+        let name: Arc<str> = Arc::from(name);
+        let ino = self.nodes.insert(Node {
+            meta: Meta::new(if is_dir { DIR_PERM } else { FILE_PERM }),
             body,
+            parent,
+            name: Arc::clone(&name),
             linked: true,
             open: 0,
-        };
-        self.nodes.insert(ino, node);
+        });
+        if is_dir {
+            self.dirs.insert(ino, Dir::default());
+        }
+        let dir = self.dir_mut(parent)?;
+        dir.names.insert(&name);
+        dir.entries.insert(name, ino);
         Ok(ino)
     }
 
@@ -505,9 +585,10 @@ impl State {
     }
 
     fn drop_node(&mut self, ino: Ino) {
-        if let Some(node) = self.nodes.remove(&ino) {
+        if let Some(node) = self.nodes.remove(ino) {
             self.release(node.data_bytes());
         }
+        self.dirs.remove(&ino);
     }
 
     /// The bytes that removing the entry `ino`, named `name`, would give back now.
@@ -530,7 +611,7 @@ impl State {
             Ok(_) if disposition == Disposition::CreateNew => Err(FsError::Exists),
             Ok(ino) => {
                 let node = self.node(ino)?;
-                if matches!(node.body, Body::Dir(_)) {
+                if matches!(node.body, Body::Dir) {
                     return Err(is_a_directory());
                 }
                 if mode.access() != Access::Read && node.attr().is_read_only() {
@@ -594,7 +675,7 @@ impl State {
         let end = offset
             .checked_add(data.len() as u64)
             .ok_or_else(|| FsError::Other("offset too large".to_owned()))?;
-        let node = self.nodes.get_mut(&ino).ok_or_else(corrupt)?;
+        let node = self.nodes.get_mut(ino).ok_or_else(corrupt)?;
         let Body::File(file) = &mut node.body else {
             return Err(is_a_directory());
         };
@@ -623,7 +704,7 @@ impl State {
             }
         };
         if let Some(size) = changes.size {
-            if matches!(self.node(ino)?.body, Body::Dir(_)) {
+            if matches!(self.node(ino)?.body, Body::Dir) {
                 return Err(is_a_directory());
             }
             if !may_resize {
@@ -647,7 +728,7 @@ impl State {
             return Err(FsError::PermissionDenied);
         }
         let ino = self.lookup(from)?;
-        let from_is_dir = matches!(self.node(ino)?.body, Body::Dir(_));
+        let from_is_dir = matches!(self.node(ino)?.body, Body::Dir);
         let (to_parent, to_name) = self.parent(to)?;
         if from == to {
             return if replace {
@@ -667,8 +748,10 @@ impl State {
                     return Err(FsError::Exists);
                 }
                 match &self.node(target)?.body {
-                    Body::Dir(dir) if !dir.entries.is_empty() => return Err(FsError::NotEmpty),
-                    Body::Dir(_) if !from_is_dir => return Err(is_a_directory()),
+                    Body::Dir if !self.dir(target)?.entries.is_empty() => {
+                        return Err(FsError::NotEmpty);
+                    }
+                    Body::Dir if !from_is_dir => return Err(is_a_directory()),
                     Body::File(_) if from_is_dir => return Err(not_a_directory()),
                     _ => Some(target),
                 }
@@ -695,38 +778,72 @@ impl State {
         dir.entries.remove(from_name);
         dir.names.remove(from_name);
         self.release(entry_cost(from_name));
+        let to_name: Arc<str> = Arc::from(to_name);
         let dir = self.dir_mut(to_parent)?;
-        dir.entries.insert(to_name.into(), ino);
-        dir.names.insert(to_name);
+        dir.names.insert(&to_name);
+        dir.entries.insert(Arc::clone(&to_name), ino);
+        let node = self.node_mut(ino)?;
+        node.parent = to_parent;
+        node.name = to_name;
         self.used += needed;
         self.changed();
         Ok(())
     }
+}
 
-    fn snapshot(&self) -> Snapshot {
-        let mut entries = Vec::with_capacity(self.nodes.len());
-        // Depth first, so each parent comes before its children: (ino, parent's index, name).
-        let mut pending: Vec<(Ino, usize, Arc<str>)> = vec![(ROOT, 0, Arc::from(""))];
-        while let Some((ino, parent, name)) = pending.pop() {
-            let Some(node) = self.nodes.get(&ino) else {
-                continue;
-            };
-            let index = entries.len();
-            let pages = match &node.body {
-                Body::File(file) => Some(file.pages.clone()),
-                Body::Dir(dir) => {
-                    pending.extend(
-                        dir.entries
-                            .iter()
-                            .map(|(name, &child)| (child, index, Arc::clone(name))),
-                    );
-                    None
-                }
-            };
-            entries.push(SnapshotEntry::new(parent, name, node.attr(), pages));
-        }
-        Snapshot::new(self.changes, entries)
+/// Builds a [`Snapshot`] from the chunks a snapshot took, after the lock has gone: the linked
+/// nodes in tree order, a parent before its children, from each node's parent and name.
+fn snapshot_of(chunks: &[Arc<Chunk>], changes: u64, held: Duration) -> Snapshot {
+    let nodes = || {
+        chunks
+            .iter()
+            .flat_map(|chunk| chunk.iter())
+            .enumerate()
+            .filter_map(|(ino, node)| Some((ino as Ino, node.as_ref().filter(|node| node.linked)?)))
+    };
+    // Each directory's children: by parent, then by number, so the order does not depend on how
+    // hash maps lay names out.
+    let mut children: Vec<(Ino, Ino)> = nodes()
+        .filter(|&(ino, _)| ino != ROOT)
+        .map(|(ino, node)| (node.parent, ino))
+        .collect();
+    children.sort_unstable();
+    let node = |ino: Ino| {
+        let (chunk, slot) = split(ino);
+        chunks.get(chunk)?.get(slot)?.as_ref()
+    };
+
+    let mut entries = Vec::with_capacity(children.len() + 1);
+    // Depth first: (ino, the index of its parent's entry).
+    let mut pending: Vec<(Ino, usize)> = vec![(ROOT, 0)];
+    while let Some((ino, parent)) = pending.pop() {
+        let Some(found) = node(ino) else {
+            continue;
+        };
+        let index = entries.len();
+        let pages = match &found.body {
+            Body::File(file) => Some(file.pages.clone()),
+            Body::Dir => {
+                let from = children.partition_point(|&(of, _)| of < ino);
+                let to = children.partition_point(|&(of, _)| of <= ino);
+                // In reverse, so they come off the stack in order.
+                pending.extend(
+                    children[from..to]
+                        .iter()
+                        .rev()
+                        .map(|&(_, child)| (child, index)),
+                );
+                None
+            }
+        };
+        entries.push(SnapshotEntry::new(
+            parent,
+            Arc::clone(&found.name),
+            found.attr(),
+            pages,
+        ));
     }
+    Snapshot::new(changes, entries, held)
 }
 
 #[async_trait]
@@ -747,9 +864,7 @@ impl RemoteFs for RamFs {
 
     async fn read_dir(&self, path: &RemotePath) -> FsResult<Vec<DirEntry>> {
         let state = self.state();
-        let Body::Dir(dir) = &state.node(state.lookup(path)?)?.body else {
-            return Err(not_a_directory());
-        };
+        let dir = state.dir(state.lookup(path)?)?;
         let mut entries = dir
             .entries
             .iter()
@@ -838,14 +953,14 @@ impl RemoteFs for RamFs {
             Err(error) => return Err(error),
         }
         let (parent, name) = state.parent(path)?;
-        let ino = state.link(parent, name, Body::Dir(Box::default()))?;
+        let ino = state.link(parent, name, Body::Dir)?;
         state.changed();
         Ok(state.node(ino)?.attr())
     }
 
     async fn remove_file(&self, path: &RemotePath) -> FsResult<()> {
         let mut state = self.state_mut();
-        if matches!(state.node(state.lookup(path)?)?.body, Body::Dir(_)) {
+        if matches!(state.node(state.lookup(path)?)?.body, Body::Dir) {
             return Err(is_a_directory());
         }
         let (parent, name) = state.parent(path)?;
@@ -856,10 +971,11 @@ impl RemoteFs for RamFs {
 
     async fn remove_dir(&self, path: &RemotePath) -> FsResult<()> {
         let mut state = self.state_mut();
-        match &state.node(state.lookup(path)?)?.body {
+        let ino = state.lookup(path)?;
+        match &state.node(ino)?.body {
             Body::File(_) => return Err(not_a_directory()),
-            Body::Dir(dir) if !dir.entries.is_empty() => return Err(FsError::NotEmpty),
-            Body::Dir(_) => {}
+            Body::Dir if !state.dir(ino)?.entries.is_empty() => return Err(FsError::NotEmpty),
+            Body::Dir => {}
         }
         let (parent, name) = state.parent(path)?;
         state.unlink(parent, name)?;
@@ -896,9 +1012,7 @@ impl RemoteFs for RamFs {
         windows_name: &str,
     ) -> FsResult<Result<Option<String>, NameError>> {
         let state = self.state();
-        let Body::Dir(dir) = &state.node(state.lookup(dir)?)?.body else {
-            return Err(not_a_directory());
-        };
+        let dir = state.dir(state.lookup(dir)?)?;
         Ok(dir
             .names
             .resolve(windows_name)

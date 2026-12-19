@@ -639,7 +639,7 @@ pub fn read_image<R: Read>(
         .zip(pages)
         .map(|(entry, pages)| SnapshotEntry::new(entry.parent, entry.name, entry.attr, pages))
         .collect();
-    let fs = RamFs::from_snapshot(&Snapshot::new(0, entries), capacity).map_err(
+    let fs = RamFs::from_snapshot(&Snapshot::new(0, entries, Duration::ZERO), capacity).map_err(
         |error| match error {
             FsError::NoSpace => ImageError::TooBig { needs, capacity },
             FsError::Exists => damaged("a folder holds two entries of one name"),
