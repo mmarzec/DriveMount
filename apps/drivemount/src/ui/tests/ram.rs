@@ -3,11 +3,14 @@
 //! The questions of spec §7.4.4 for RAM disks that keep nothing (FR-RAM-04): unmounting one that
 //! holds data, *Unmount all*, Quit and Delete name what would be lost; an empty disk asks nothing.
 
+use std::path::PathBuf;
+
 use drivemount_core::config::{Config, Settings};
 use drivemount_core::manager::MountState;
 use drivemount_core::profile::{
     DriveChoice, Persistence, Profile, Protocol, RamProfile, SAVES_RAM_IMAGES,
 };
+use drivemount_vfs::{MountError, RamImageProblem};
 use drivemount_win::tray::TrayEvent;
 use slint::ComponentHandle;
 use slint::platform::{Key, WindowEvent};
@@ -334,4 +337,85 @@ fn the_page_names_each_mode() {
     let view = fixture.ui.window().get_page_view();
     assert_eq!(view.persistence, "Save on unmount");
     assert_eq!(view.last_saved, "Never");
+}
+
+fn image_error(problem: RamImageProblem) -> MountState {
+    MountState::Error(MountError::RamImage {
+        letter: super::letter('R'),
+        problem,
+        image: PathBuf::from(r"C:\images\disk.dmram"),
+    })
+}
+
+/// FR-RAM-07, OD-12: a damaged or newer image has *Mount empty* beside its error on the page; a
+/// missing folder does not, as an empty disk would replace the image at its next save.
+#[test]
+fn a_damaged_image_offers_mount_empty_and_a_missing_folder_does_not() {
+    let disk = kept_disk("Scratch");
+    let id = disk.id;
+    let fixture = Fixture::new(vec![disk]);
+    fixture.key(Key::DownArrow);
+    fixture.key(" ");
+    assert!(fixture.labelled("Mount empty").is_none(), "no error yet");
+
+    for problem in [RamImageProblem::Damaged, RamImageProblem::Newer] {
+        fixture.set_state(id, image_error(problem), None);
+        let view = fixture.ui.window().get_page_view();
+        assert!(view.can_mount_empty, "{problem:?}");
+        assert!(view.problem_is_error);
+        fixture.press("Mount empty");
+        assert_eq!(fixture.take_sent(), [UiCommand::MountEmpty(id)]);
+    }
+
+    let missing = RamImageProblem::FolderMissing;
+    fixture.set_state(id, image_error(missing), None);
+    assert!(!fixture.ui.window().get_page_view().can_mount_empty);
+    assert!(fixture.labelled("Mount empty").is_none());
+    // Retrying is a mount, which loads again.
+    fixture.set_state(id, MountState::Connecting, None);
+    assert!(!fixture.ui.window().get_page_view().can_mount_empty);
+}
+
+/// FR-RAM-07: the row says how far the image has loaded, only while it connects.
+#[test]
+fn a_loading_disk_s_row_says_how_far_it_has_got() {
+    let disk = kept_disk("Scratch");
+    let id = disk.id;
+    let fixture = Fixture::new(vec![disk]);
+    fixture.ui.set_ram_loading(id, Some(40));
+    assert!(
+        !fixture.entry(0).has_space,
+        "not connecting: news from an old attempt"
+    );
+
+    fixture.set_state(id, MountState::Connecting, None);
+    fixture.ui.set_ram_loading(id, Some(40));
+    let row = fixture.entry(0);
+    assert!(row.has_space);
+    assert_eq!(row.space_text, "Loading… 40%");
+    assert!((row.space_used - 0.4).abs() < 1e-6);
+    assert!(!row.space_is_stale);
+
+    fixture.ui.set_ram_loading(id, None);
+    assert!(!fixture.entry(0).has_space);
+    fixture.ui.set_ram_loading(id, Some(90));
+    fixture.set_state(id, MountState::Mounted, Some('R'));
+    assert!(!fixture.entry(0).space_text.starts_with("Loading"));
+}
+
+/// What a loaded image holds is known before the drive is mounted, and still counts once it is.
+#[test]
+fn what_a_disk_holds_while_it_connects_counts_once_it_is_mounted() {
+    let disk = ram_disk("Scratch");
+    let id = disk.id;
+    let fixture = Fixture::new(vec![disk]);
+    fixture.set_state(id, MountState::Connecting, None);
+    fixture.ui.set_ram_holds_data(id, true);
+    fixture.set_state(id, MountState::Mounted, Some('R'));
+    fixture.press("Unmount Scratch");
+    assert!(fixture.take_sent().is_empty());
+    assert_eq!(
+        question(&fixture),
+        "The contents of R: will be lost. Unmount anyway?"
+    );
 }

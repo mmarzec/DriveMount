@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use drivemount_core::config::{Config, ConfigStore, Settings};
 use drivemount_core::manager::{BackendFactory, DriveLetters, ManagerParts, MountState};
-use drivemount_core::profile::RamProfile;
+use drivemount_core::profile::{Persistence, RamProfile};
 use drivemount_core::profile::{Profile, Protocol, SftpAuth, SftpProfile};
 use drivemount_vfs::{
     ConnectError, Health, MemorySecretStore, MountBackend, MountError, Prompter, RamStatus, Secret,
@@ -52,6 +52,9 @@ struct Script {
     tests_dropped: AtomicUsize,
     /// What a pretend RAM disk holds.
     ram: watch::Sender<RamStatus>,
+    /// Whether a mount waits until this goes true, as a RAM disk loading its image.
+    mounts_wait: AtomicBool,
+    mount_may_finish: tokio::sync::Notify,
 }
 
 struct CountsDrop(Arc<Script>);
@@ -68,7 +71,11 @@ struct PretendFactory(Arc<Script>);
 impl BackendFactory for PretendFactory {
     fn create(&self, profile: &Profile, _: &Settings) -> Result<Box<dyn MountBackend>, MountError> {
         let ram = matches!(profile.protocol, Protocol::Ram(_)).then(|| self.0.ram.subscribe());
-        Ok(Box::new(PretendDrive(watch::channel(Health::Ok).0, ram)))
+        Ok(Box::new(PretendDrive(
+            watch::channel(Health::Ok).0,
+            ram,
+            Arc::clone(&self.0),
+        )))
     }
 
     async fn test(
@@ -87,11 +94,18 @@ impl BackendFactory for PretendFactory {
     }
 }
 
-struct PretendDrive(watch::Sender<Health>, Option<watch::Receiver<RamStatus>>);
+struct PretendDrive(
+    watch::Sender<Health>,
+    Option<watch::Receiver<RamStatus>>,
+    Arc<Script>,
+);
 
 #[async_trait]
 impl MountBackend for PretendDrive {
     async fn mount(&self, _: DriveLetter, _: &dyn Prompter) -> Result<(), MountError> {
+        if self.2.mounts_wait.load(Ordering::SeqCst) {
+            self.2.mount_may_finish.notified().await;
+        }
         Ok(())
     }
 
@@ -746,10 +760,10 @@ fn what_a_ram_disk_holds_decides_whether_unmounting_it_asks() {
 
     fixture.send(UiCommand::Mount(id));
     fixture.until("mounted", |f| f.is_mounted(0));
-    fixture
-        .script
-        .ram
-        .send_replace(RamStatus { holds_data: true });
+    fixture.script.ram.send_replace(RamStatus {
+        holds_data: true,
+        loading: None,
+    });
     // The engine's word arrives in its own time: pressing again until the question comes.
     fixture.until("the question", |f| {
         f.ui.window().invoke_row_primary(0);
@@ -762,10 +776,10 @@ fn what_a_ram_disk_holds_decides_whether_unmounting_it_asks() {
     fixture.ui.window().invoke_question_answered(false);
 
     // Emptied: Unmount goes at once.
-    fixture
-        .script
-        .ram
-        .send_replace(RamStatus { holds_data: false });
+    fixture.script.ram.send_replace(RamStatus {
+        holds_data: false,
+        loading: None,
+    });
     fixture.until("unmounted without asking", |f| {
         if f.is_mounted(0) {
             f.ui.window().invoke_row_primary(0);
@@ -775,4 +789,69 @@ fn what_a_ram_disk_holds_decides_whether_unmounting_it_asks() {
         }
         !f.is_mounted(0)
     });
+}
+
+/// FR-RAM-07 from the drive to the row: while a RAM disk's image loads, during *Connecting*, its
+/// row says how far it has got, and stops saying so once it is mounted.
+#[test]
+fn a_loading_ram_disk_shows_how_far_it_has_got() {
+    let mut saved = Profile::new("Scratch", Protocol::Ram(RamProfile::new(64)));
+    let Protocol::Ram(ram) = &mut saved.protocol else {
+        unreachable!();
+    };
+    ram.persistence = Persistence::Snapshot { every_mins: None };
+    let id = saved.id;
+    let fixture = fixture(vec![saved]);
+    let row = |f: &Fixture| f.ui.window().get_entries().row_data(0).unwrap();
+    fixture.script.mounts_wait.store(true, Ordering::SeqCst);
+
+    fixture.send(UiCommand::Mount(id));
+    fixture.until("connecting", |f| {
+        f.manager.status(id).map(|event| event.state) == Some(MountState::Connecting)
+    });
+    fixture.script.ram.send_replace(RamStatus {
+        holds_data: false,
+        loading: Some(40),
+    });
+    fixture.until("40%", |f| row(f).space_text == "Loading… 40%");
+    assert!(row(&fixture).has_space);
+    assert!((row(&fixture).space_used - 0.4).abs() < 1e-6);
+
+    // Loaded, holding files, then mounted: the bar is gone, and Unmount asks.
+    fixture.script.ram.send_replace(RamStatus {
+        holds_data: true,
+        loading: None,
+    });
+    fixture.until("loaded", |f| row(f).space_text.is_empty());
+    fixture.script.mount_may_finish.notify_one();
+    fixture.until("mounted", |f| f.is_mounted(0));
+    assert!(!row(&fixture).space_text.starts_with("Loading"));
+    fixture.until("the question", |f| {
+        f.ui.window().invoke_row_primary(0);
+        !f.ui.window().get_question().is_empty()
+    });
+}
+
+/// OD-12: *Mount empty* sets the image aside as `<id>.dmram.bad`, replacing an older one, and
+/// mounts the disk.
+#[test]
+fn mount_empty_sets_the_image_aside_and_mounts() {
+    let images = tempfile::tempdir().unwrap();
+    let mut saved = Profile::new("Scratch", Protocol::Ram(RamProfile::new(64)));
+    let Protocol::Ram(ram) = &mut saved.protocol else {
+        unreachable!();
+    };
+    ram.persistence = Persistence::Snapshot { every_mins: None };
+    ram.image_dir = Some(images.path().to_owned());
+    let id = saved.id;
+    let image = images.path().join(format!("{id}.dmram"));
+    let bad = images.path().join(format!("{id}.dmram.bad"));
+    std::fs::write(&image, b"damaged").unwrap();
+    std::fs::write(&bad, b"older").unwrap();
+    let fixture = fixture(vec![saved]);
+
+    fixture.send(UiCommand::MountEmpty(id));
+    fixture.until("mounted", |f| f.is_mounted(0));
+    assert!(!image.exists());
+    assert_eq!(std::fs::read(&bad).unwrap(), b"damaged");
 }

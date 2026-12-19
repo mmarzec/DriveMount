@@ -83,6 +83,32 @@ export global Texts {
     public pure function connection-lost() -> string {
         return @tr("Connection lost.");
     }
+    // E-RAM-IMAGE and E-RAM-FULL (FR-RAM-07).
+    public pure function ram-image-damaged(letter: string) -> string {
+        return @tr("The saved image of {} is damaged.", letter);
+    }
+    public pure function ram-image-newer(letter: string) -> string {
+        return @tr("The saved image of {} was made by a newer DriveMount.", letter);
+    }
+    public pure function ram-image-kept(file: string) -> string {
+        return @tr("The file is kept. Mount empty sets it aside as {} and mounts an empty disk.", file);
+    }
+    public pure function ram-folder-missing(folder: string) -> string {
+        return @tr("The image folder {} is not available.", folder);
+    }
+    public pure function ram-folder-missing-hint() -> string {
+        return @tr("Connect the disk it is on, or edit the RAM disk and choose another folder.");
+    }
+    public pure function ram-full(letter: string, needs: string, size: string) -> string {
+        return @tr("The image of {} needs {}, more than its size of {}.", letter, needs, size);
+    }
+    public pure function ram-full-hint() -> string {
+        return @tr("Edit the RAM disk and make it larger.");
+    }
+    // A RAM disk's row while its image loads (FR-RAM-07).
+    public pure function ram-loading(percent: int) -> string {
+        return @tr("Loading… {}%", percent);
+    }
     public pure function internal() -> string {
         return @tr("Unexpected error.");
     }
@@ -262,6 +288,9 @@ export global Texts {
     }
     public pure function secret-not-removed() -> string {
         return @tr("Nothing was saved, as the saved password could not be removed.");
+    }
+    public pure function image-not-moved() -> string {
+        return @tr("Nothing was saved, as the disk's image could not be moved to the new folder. See the log for details.");
     }
     public pure function not-saved() -> string {
         return @tr("The connection could not be saved. See the log for details.");

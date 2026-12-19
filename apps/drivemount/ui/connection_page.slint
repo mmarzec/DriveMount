@@ -34,6 +34,8 @@ export struct PageView {
     network-drive: bool,
     // Mode 2, while it is mounted (FR-RAM-05).
     can-save-now: bool,
+    // After E-RAM-IMAGE for a damaged or newer image (FR-RAM-07).
+    can-mount-empty: bool,
     name: string,
     status: RowStatus,
     letter: string,
@@ -90,6 +92,7 @@ export component ConnectionPage {
     callback open();
     callback copy-path();
     callback save-now();
+    callback mount-empty();
 
     property <bool> is-profile: root.view.kind == EntryKind.profile;
     property <bool> is-external: root.view.kind == EntryKind.external;
@@ -477,6 +480,14 @@ export component ConnectionPage {
                 enabled: root.interactive;
                 clicked => {
                     root.open();
+                }
+            }
+
+            if root.is-profile && root.view.can-mount-empty: AppButton {
+                text: @tr("Mount empty");
+                enabled: root.interactive;
+                clicked => {
+                    root.mount-empty();
                 }
             }
 

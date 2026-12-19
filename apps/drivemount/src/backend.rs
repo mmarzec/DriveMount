@@ -8,11 +8,56 @@ use std::path::Path;
 use std::time::Duration;
 
 use drivemount_core::profile::{
-    JumpAuth, NfsProfile as SavedNfs, SftpAuth, SftpProfile as SavedSftp,
+    JumpAuth, NfsProfile as SavedNfs, RamProfile, SftpAuth, SftpProfile as SavedSftp,
 };
 use drivemount_nfs::{Identity, NfsProfile};
+use drivemount_ram::{ImageError, ImageFiles, Replace};
 use drivemount_sftp::connector::{AgentSource, Auth, JumpHost, SftpProfile};
-use drivemount_vfs::{Secret, SecretSlot};
+use drivemount_vfs::{ConnectError, DriveLetter, MountError, RamImageProblem, Secret, SecretSlot};
+use uuid::Uuid;
+
+/// Where a RAM disk's image is (spec §6.5), for a disk that has one (mode 2): its chosen folder, or
+/// the default one under `%LOCALAPPDATA%`, which is made when first needed. `None` for a disk that
+/// keeps nothing, or with neither a chosen folder nor `LOCALAPPDATA`. `replace` moves a finished
+/// save into place.
+#[must_use]
+pub fn ram_image_files(id: Uuid, ram: &RamProfile, replace: Replace) -> Option<ImageFiles> {
+    if !ram.persistence.has_image() {
+        return None;
+    }
+    let folder = ram.image_dir_or_default(id)?;
+    Some(ImageFiles::new(folder, ram.image_dir.is_none(), id).with_replace(replace))
+}
+
+/// What a mount that could not load the image in `files` of the disk on `letter` fails with (FR-RAM-07, spec
+/// §7.8): E-RAM-IMAGE, E-RAM-FULL, or E-INTERNAL when the disk could not be read at all, which is
+/// no reason to offer *Mount empty*.
+#[must_use]
+pub fn ram_load_error(letter: DriveLetter, files: &ImageFiles, error: ImageError) -> MountError {
+    let image = |problem| MountError::RamImage {
+        letter,
+        problem,
+        image: files.image(),
+    };
+    match error {
+        ImageError::Damaged(reason) => {
+            tracing::warn!(%letter, %reason, "the RAM disk's image is damaged");
+            image(RamImageProblem::Damaged)
+        }
+        ImageError::Newer { version, flags } => {
+            tracing::warn!(%letter, version, flags, "the RAM disk's image is newer than this DriveMount");
+            image(RamImageProblem::Newer)
+        }
+        ImageError::FolderMissing(_) => image(RamImageProblem::FolderMissing),
+        ImageError::TooBig { needs, capacity } => MountError::RamFull {
+            letter,
+            needs,
+            size: capacity,
+        },
+        ImageError::Cancelled => MountError::Connect(ConnectError::Cancelled),
+        ImageError::Io(error) => MountError::Other(format!("reading the image: {error}")),
+    }
+}
 
 /// The most dispatcher threads a drive gets (spec §6.1).
 const MOST_THREADS: u32 = 8;
@@ -121,10 +166,12 @@ pub use self::windows::{
 mod windows {
     use std::env;
     use std::io;
+    use std::ops::ControlFlow;
     use std::path::PathBuf;
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::thread;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use drivemount_core::config::Settings;
     use drivemount_core::manager::{BackendFactory, DriveLetters, RamDisks};
@@ -132,7 +179,7 @@ mod windows {
         Profile, Protocol, RamProfile, SmbAuth as SavedSmbAuth, SmbProfile,
     };
     use drivemount_nfs::{NfsConnector, NfsOptions};
-    use drivemount_ram::RamConnector;
+    use drivemount_ram::{ImageFiles, Loaded, RamConnector, RamFs};
     use drivemount_sftp::connector::SftpConnector;
     use drivemount_smb::{SmbAuth, SmbBackend, SmbTarget};
     use drivemount_vfs::{
@@ -140,11 +187,15 @@ mod windows {
         RamStatus, RemoteFs, Secret, SecretSlot, SecretStore, async_trait,
     };
     use drivemount_win::drives::is_letter_free;
+    use drivemount_win::files;
     use drivemount_winfsp::{Caching, VolumeConfig, WinFspBackend};
     use tokio::sync::watch;
     use uuid::Uuid;
 
-    use super::{dispatcher_threads, nfs_profile, own_slot, ram_capacity, sftp_profile};
+    use super::{
+        dispatcher_threads, nfs_profile, own_slot, ram_capacity, ram_image_files, ram_load_error,
+        sftp_profile,
+    };
 
     /// The drive WinFsp shows for a server's profile: its name, its file system's, and its cache.
     fn volume_config(
@@ -228,9 +279,37 @@ mod windows {
             drivemount_win::memory::physical()
         }
 
-        /// Nothing writes images before M5-07, which reads this from the image's header and tree.
-        fn image_used(&self, _: &Profile) -> Option<u64> {
-            None
+        /// From the image's header and tree, for a disk that has one (FR-RAM-11). An image that
+        /// cannot be read holds nothing as far as Save is concerned; mounting it says what is
+        /// wrong.
+        fn image_used(&self, profile: &Profile) -> Option<u64> {
+            let Protocol::Ram(ram) = &profile.protocol else {
+                return None;
+            };
+            let files = ram_image_files(profile.id, ram, files::replace)?;
+            match files.info() {
+                Ok(info) => info.map(|info| info.used),
+                Err(error) => {
+                    tracing::info!(id = %profile.id, %error, "could not read what the image holds");
+                    None
+                }
+            }
+        }
+
+        /// With `MoveFileExW`, which copies to another volume when it has to (FR-RAM-11).
+        fn move_image(&self, old: &Profile, new: &Profile) -> io::Result<()> {
+            let (Protocol::Ram(was), Protocol::Ram(now)) = (&old.protocol, &new.protocol) else {
+                return Ok(());
+            };
+            let (Some(from), Some(to)) = (
+                ram_image_files(old.id, was, files::replace),
+                ram_image_files(new.id, now, files::replace),
+            ) else {
+                return Ok(());
+            };
+            from.move_to(&to, files::move_to)?;
+            tracing::info!(id = %new.id, from = %from.folder().display(), to = %to.folder().display(), "moved the RAM disk's image");
+            Ok(())
         }
     }
 
@@ -289,12 +368,20 @@ mod windows {
                     return Ok(Box::new(WinFspBackend::new(connector, config)));
                 }
                 Protocol::Ram(ram) => {
+                    let image = ram_image_files(profile.id, ram, files::replace);
+                    if ram.persistence.has_image() && image.is_none() {
+                        return Err(MountError::Other(
+                            "LOCALAPPDATA is not set, so the image has no folder".to_owned(),
+                        ));
+                    }
                     let connector = RamConnector::new(ram_capacity(ram.size_mib));
-                    let status = connector.fs().status();
                     let config = ram_volume_config(profile, ram, settings);
                     return Ok(Box::new(RamDrive {
-                        drive: WinFspBackend::new(connector, config),
-                        status,
+                        drive: WinFspBackend::new(connector.clone(), config),
+                        connector,
+                        image,
+                        status: watch::Sender::new(RamStatus::default()),
+                        generation: AtomicU64::new(0),
                     }));
                 }
             };
@@ -385,16 +472,108 @@ mod windows {
     /// drops it, after the unmount (FR-RAM-10).
     struct RamDrive {
         drive: WinFspBackend<RamConnector>,
-        status: watch::Receiver<RamStatus>,
+        /// The drive's, shared: the loaded image is installed into it before the drive starts.
+        connector: RamConnector,
+        /// Where its image is: `Some` for a disk that has one (mode 2).
+        image: Option<ImageFiles>,
+        status: watch::Sender<RamStatus>,
+        /// The generation of the image it loaded, 0 for none: M5-08's saves follow on from it.
+        generation: AtomicU64,
+    }
+
+    impl RamDrive {
+        /// Reads the image, if the disk has one, on a blocking thread, with `status` saying how far
+        /// it has got (FR-RAM-07). Dropping the future stops the reading at its next page, and the
+        /// image is never changed. `None` when there is no image: the disk starts empty.
+        async fn load(&self, letter: DriveLetter) -> Result<Option<Loaded>, MountError> {
+            /// Tells the reading to stop when the mount is dropped, as by *Cancel*.
+            struct StopOnDrop(Arc<AtomicBool>);
+            impl Drop for StopOnDrop {
+                fn drop(&mut self) {
+                    self.0.store(true, Ordering::Relaxed);
+                }
+            }
+
+            let Some(files) = self.image.clone() else {
+                return Ok(None);
+            };
+            let shown = files.clone();
+            let stop = Arc::new(AtomicBool::new(false));
+            let _stop_on_drop = StopOnDrop(Arc::clone(&stop));
+            let status = self.status.clone();
+            let capacity = self.connector.capacity();
+            let started = Instant::now();
+            status.send_modify(|status| status.loading = Some(0));
+            let read = tokio::task::spawn_blocking(move || {
+                let mut shown = 0;
+                files.load(capacity, |progress| {
+                    if stop.load(Ordering::Relaxed) {
+                        return ControlFlow::Break(());
+                    }
+                    let percent = progress.percent();
+                    if percent != shown {
+                        shown = percent;
+                        status.send_modify(|status| status.loading = Some(percent));
+                    }
+                    ControlFlow::Continue(())
+                })
+            })
+            .await;
+            self.status.send_modify(|status| status.loading = None);
+            let loaded = read
+                .map_err(|error| MountError::Other(format!("loading the image: {error}")))?
+                .map_err(|error| ram_load_error(letter, &shown, error))?;
+            if let Some(loaded) = &loaded {
+                tracing::info!(
+                    generation = loaded.header.generation,
+                    bytes = loaded.header.data_bytes,
+                    took = ?started.elapsed(),
+                    "loaded the RAM disk's image"
+                );
+            }
+            Ok(loaded)
+        }
+    }
+
+    /// Passes on what `fs` holds to the drive's status, until the file system goes.
+    fn follow(fs: &RamFs, to: watch::Sender<RamStatus>) {
+        let mut from = fs.status();
+        let holds_data = from.borrow_and_update().holds_data;
+        to.send_if_modified(|status| {
+            std::mem::replace(&mut status.holds_data, holds_data) != holds_data
+        });
+        tokio::spawn(async move {
+            while from.changed().await.is_ok() {
+                let holds_data = from.borrow_and_update().holds_data;
+                to.send_if_modified(|status| {
+                    std::mem::replace(&mut status.holds_data, holds_data) != holds_data
+                });
+            }
+        });
     }
 
     #[async_trait]
     impl MountBackend for RamDrive {
+        /// Loads the image first, if the disk has one, and only then starts the drive, so that it
+        /// appears whole. A second call, after the letter was taken, loads nothing again.
         async fn mount(
             &self,
             letter: DriveLetter,
             prompter: &dyn Prompter,
         ) -> Result<(), MountError> {
+            if !self.connector.has_fs() {
+                let fs = match self.load(letter).await? {
+                    Some(loaded) => {
+                        self.generation
+                            .store(loaded.header.generation, Ordering::Relaxed);
+                        Arc::new(loaded.fs)
+                    }
+                    None => Arc::new(RamFs::new(self.connector.capacity())),
+                };
+                follow(&fs, self.status.clone());
+                // Nothing else installs one, and nothing connects before the drive starts.
+                let _ = self.connector.install(fs);
+            }
             self.drive.mount(letter, prompter).await
         }
 
@@ -412,7 +591,7 @@ mod windows {
         }
 
         fn ram_status(&self) -> Option<watch::Receiver<RamStatus>> {
-            Some(self.status.clone())
+            Some(self.status.subscribe())
         }
     }
 
@@ -467,6 +646,90 @@ mod tests {
     use drivemount_core::profile::JumpHost as SavedJump;
 
     use super::*;
+
+    fn moved(_: &Path, _: &Path) -> std::io::Result<()> {
+        Ok(())
+    }
+
+    /// Spec §6.5: only a disk that keeps its image has image files, in the folder it chose or the
+    /// default one, which is made when first needed.
+    #[test]
+    fn a_disk_that_keeps_an_image_has_its_files_in_its_folder() {
+        let id = Uuid::from_u128(7);
+        let mut ram = RamProfile::new(64);
+        assert!(ram_image_files(id, &ram, moved).is_none(), "mode None");
+
+        ram.persistence = drivemount_core::profile::Persistence::Snapshot { every_mins: None };
+        ram.image_dir = Some(PathBuf::from(r"E:\images"));
+        let chosen = ram_image_files(id, &ram, moved).unwrap();
+        assert_eq!(chosen.folder(), Path::new(r"E:\images"));
+        assert_eq!(
+            chosen.image(),
+            Path::new(r"E:\images").join(format!("{id}.dmram"))
+        );
+
+        ram.image_dir = None;
+        if let Some(default) = ram_image_files(id, &ram, moved) {
+            assert!(
+                default
+                    .folder()
+                    .ends_with(format!(r"DriveMount\ramdisks\{id}"))
+            );
+        }
+    }
+
+    /// Spec §7.8: each failure to load is the error it shows as; one the disk could not even read
+    /// is no reason to offer *Mount empty*.
+    #[test]
+    fn a_failed_load_is_e_ram_image_or_e_ram_full() {
+        let letter = DriveLetter::new('R').unwrap();
+        let files = ImageFiles::new(PathBuf::from(r"E:\images"), false, "id");
+        let image = |problem| MountError::RamImage {
+            letter,
+            problem,
+            image: PathBuf::from(r"E:\images\id.dmram"),
+        };
+        let cases = [
+            (
+                ImageError::Damaged("cut".to_owned()),
+                image(RamImageProblem::Damaged),
+            ),
+            (
+                ImageError::Newer {
+                    version: 2,
+                    flags: 0,
+                },
+                image(RamImageProblem::Newer),
+            ),
+            (
+                ImageError::FolderMissing(PathBuf::from(r"E:\images")),
+                image(RamImageProblem::FolderMissing),
+            ),
+            (
+                ImageError::TooBig {
+                    needs: 10,
+                    capacity: 5,
+                },
+                MountError::RamFull {
+                    letter,
+                    needs: 10,
+                    size: 5,
+                },
+            ),
+            (
+                ImageError::Cancelled,
+                MountError::Connect(ConnectError::Cancelled),
+            ),
+        ];
+        for (error, expected) in cases {
+            assert_eq!(ram_load_error(letter, &files, error), expected);
+        }
+        let unreadable = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        assert!(matches!(
+            ram_load_error(letter, &files, ImageError::Io(unreadable)),
+            MountError::Other(_)
+        ));
+    }
 
     fn saved(auth: SftpAuth) -> SavedSftp {
         let mut saved = SavedSftp::new("example.com", "deploy", auth);
@@ -697,5 +960,46 @@ mod smb_tests {
             let target = smb_target(&saved(auth), |_| panic!("asked for a secret"));
             assert!(!matches!(target.auth, SmbAuth::Password(_)));
         }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod ram_tests {
+    use std::fs;
+
+    use drivemount_core::manager::RamDisks;
+    use drivemount_core::profile::{Persistence, Profile, Protocol, RamProfile};
+
+    use super::SystemRamDisks;
+
+    fn kept_in(dir: &std::path::Path) -> Profile {
+        let mut ram = RamProfile::new(64);
+        ram.persistence = Persistence::Snapshot { every_mins: None };
+        ram.image_dir = Some(dir.to_path_buf());
+        Profile::new("Scratch", Protocol::Ram(ram))
+    }
+
+    /// FR-RAM-11: Save's move takes `<id>.dmram` to the new folder; a disk that keeps no image
+    /// there leaves it where it is.
+    #[test]
+    fn a_new_image_folder_takes_the_image() {
+        let (here, there) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let old = kept_in(here.path());
+        let name = format!("{}.dmram", old.id);
+        fs::write(here.path().join(&name), b"image").unwrap();
+
+        let mut none = old.clone();
+        if let Protocol::Ram(ram) = &mut none.protocol {
+            ram.persistence = Persistence::None;
+            ram.image_dir = Some(there.path().to_path_buf());
+        }
+        SystemRamDisks.move_image(&old, &none).unwrap();
+        assert!(here.path().join(&name).exists(), "mode None keeps no image");
+
+        let mut new = kept_in(there.path());
+        new.id = old.id;
+        SystemRamDisks.move_image(&old, &new).unwrap();
+        assert!(!here.path().join(&name).exists());
+        assert_eq!(fs::read(there.path().join(&name)).unwrap(), b"image");
     }
 }

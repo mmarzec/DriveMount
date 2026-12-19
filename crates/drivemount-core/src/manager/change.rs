@@ -113,11 +113,26 @@ pub(super) fn save(
         }
     }
 
+    // The image goes first, so the file never names a folder the image is not in (FR-RAM-11).
+    let old = old.cloned();
+    if let Some(old) = &old {
+        shared
+            .ram
+            .move_image(old, profile)
+            .map_err(ProfileChangeError::MovingImage)?;
+    }
     match position {
         Some(position) => config.profiles[position] = profile.clone(),
         None => config.profiles.push(profile.clone()),
     }
-    store.save(&config).map_err(ProfileChangeError::Save)?;
+    if let Err(error) = store.save(&config) {
+        if let Some(old) = &old
+            && let Err(back) = shared.ram.move_image(profile, old)
+        {
+            tracing::error!(id = %profile.id, error = %back, "the RAM disk's image could not be moved back");
+        }
+        return Err(ProfileChangeError::Save(error));
+    }
 
     for (slot, secret) in secrets {
         if may_keep(profile, *slot) {

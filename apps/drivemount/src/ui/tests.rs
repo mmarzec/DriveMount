@@ -20,7 +20,9 @@ use drivemount_core::manager::{MountDetail, MountEvent, MountState};
 use drivemount_core::profile::{
     DriveChoice, Profile, Protocol, SftpAuth, SftpProfile, SmbAuth, SmbProfile,
 };
-use drivemount_vfs::{ChangedHostKey, ConnectError, DriveLetter, MountError, RevokedHostKey};
+use drivemount_vfs::{
+    ChangedHostKey, ConnectError, DriveLetter, MountError, RamImageProblem, RevokedHostKey,
+};
 use i_slint_backend_testing::{AccessibleRole, ElementHandle, ElementQuery};
 use slint::platform::{Key, PointerEventButton, WindowEvent};
 use slint::{ComponentHandle, LogicalPosition, LogicalSize, Model, SharedString};
@@ -1192,6 +1194,46 @@ fn each_error_has_the_text_and_code_of_the_catalogue() {
             "E-WINFSP-MISSING",
             "WinFsp 2.1 or later is required.",
             "",
+        ),
+        (
+            MountError::RamImage {
+                letter: letter('R'),
+                problem: RamImageProblem::Damaged,
+                image: PathBuf::from(r"C:\images\6f1c.dmram"),
+            },
+            "E-RAM-IMAGE",
+            "The saved image of R: is damaged.",
+            "The file is kept. Mount empty sets it aside as 6f1c.dmram.bad and mounts an empty disk.",
+        ),
+        (
+            MountError::RamImage {
+                letter: letter('R'),
+                problem: RamImageProblem::Newer,
+                image: PathBuf::from(r"C:\images\6f1c.dmram"),
+            },
+            "E-RAM-IMAGE",
+            "The saved image of R: was made by a newer DriveMount.",
+            "The file is kept. Mount empty sets it aside as 6f1c.dmram.bad and mounts an empty disk.",
+        ),
+        (
+            MountError::RamImage {
+                letter: letter('R'),
+                problem: RamImageProblem::FolderMissing,
+                image: PathBuf::from(r"E:\images\6f1c.dmram"),
+            },
+            "E-RAM-IMAGE",
+            r"The image folder E:\images is not available.",
+            "Connect the disk it is on, or edit the RAM disk and choose another folder.",
+        ),
+        (
+            MountError::RamFull {
+                letter: letter('R'),
+                needs: (4 << 30) + 1,
+                size: 4 << 30,
+            },
+            "E-RAM-FULL",
+            "The image of R: needs 4.1 GB, more than its size of 4 GB.",
+            "Edit the RAM disk and make it larger.",
         ),
     ];
     for (error, code, text, hint) in cases {

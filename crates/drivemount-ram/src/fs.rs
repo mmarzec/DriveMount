@@ -146,7 +146,10 @@ impl RamFs {
         let holds_data = state.used > 0;
         Self {
             state: RwLock::new(state),
-            status: watch::Sender::new(RamStatus { holds_data }),
+            status: watch::Sender::new(RamStatus {
+                holds_data,
+                loading: None,
+            }),
             holds_data: AtomicBool::new(holds_data),
         }
     }
@@ -236,7 +239,10 @@ impl Drop for Changing<'_> {
         let holds_data = self.state.used > 0;
         // Only this guard writes it, and only while it holds the lock.
         if self.fs.holds_data.swap(holds_data, Ordering::Relaxed) != holds_data {
-            self.fs.status.send_replace(RamStatus { holds_data });
+            self.fs.status.send_replace(RamStatus {
+                holds_data,
+                loading: None,
+            });
         }
     }
 }

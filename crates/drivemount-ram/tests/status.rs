@@ -106,3 +106,23 @@ async fn every_connect_gives_the_same_file_system_and_the_probe_always_answers()
     assert_eq!(connector.fs().capacity(), 16 << 20);
     assert!(connector.fs().status().borrow().holds_data);
 }
+
+#[tokio::test]
+async fn a_loaded_disk_installed_before_the_first_connect_is_the_one_handed_out() {
+    let connector = RamConnector::new(16 << 20);
+    let loaded = Arc::new(RamFs::new(32 << 20));
+    assert!(!connector.has_fs());
+    assert!(connector.clone().install(Arc::clone(&loaded)).is_ok());
+    assert!(connector.has_fs(), "clones share it");
+    let fs = connector.connect(&NoPrompts).await.unwrap();
+    fs.mkdir(&path("/seen")).await.unwrap();
+    assert!(loaded.status().borrow().holds_data);
+    assert!(
+        connector.install(Arc::new(RamFs::new(1))).is_err(),
+        "only once"
+    );
+
+    let handed_out = RamConnector::new(16 << 20);
+    handed_out.connect(&NoPrompts).await.unwrap();
+    assert!(handed_out.install(loaded).is_err(), "not after a connect");
+}

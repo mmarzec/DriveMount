@@ -209,6 +209,27 @@ pub enum MountError {
     /// E-WINFSP-MISSING.
     #[error("WinFsp 2.1 or later is required")]
     WinFspMissing,
+    /// E-RAM-IMAGE: a RAM disk's saved image could not be loaded, so the drive did not mount and
+    /// the image was left as it was (FR-RAM-07, OD-12).
+    #[error("the saved image of {letter} could not be loaded: {problem}")]
+    RamImage {
+        /// The letter the drive was to have.
+        letter: DriveLetter,
+        /// What is wrong.
+        problem: RamImageProblem,
+        /// The image, `<id>.dmram`, which *Mount empty* sets aside as `<id>.dmram.bad`.
+        image: PathBuf,
+    },
+    /// E-RAM-FULL: a RAM disk's saved image holds more than the disk's size (FR-RAM-07).
+    #[error("the image of {letter} needs {needs} bytes, more than its size of {size}")]
+    RamFull {
+        /// The letter the drive was to have.
+        letter: DriveLetter,
+        /// What the image takes once loaded, in bytes.
+        needs: u64,
+        /// The disk's size, in bytes.
+        size: u64,
+    },
     /// Files are open on the drive, so it was not removed: the cue to ask the user before a
     /// [forced unmount](crate::MountBackend::unmount_forced) (FR-SMB-04). The drive is as it was.
     #[error("files are open on drive {0}")]
@@ -216,6 +237,30 @@ pub enum MountError {
     /// E-INTERNAL, with details for the log.
     #[error("{0}")]
     Other(String),
+}
+
+/// Why a RAM disk's image could not be loaded (E-RAM-IMAGE).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum RamImageProblem {
+    /// It failed its checks: cut short, a CRC that does not match, or not an image. *Mount empty*
+    /// sets it aside.
+    #[error("it is damaged")]
+    Damaged,
+    /// A newer DriveMount made it. *Mount empty* sets it aside too.
+    #[error("a newer DriveMount made it")]
+    Newer,
+    /// The chosen image folder, the image's, is not there, as on a removed USB disk. Mounting an
+    /// empty disk would replace the image at its next save, so the drive does not mount.
+    #[error("its folder is not available")]
+    FolderMissing,
+}
+
+impl RamImageProblem {
+    /// Whether *Mount empty* is offered: the image is there but cannot be used.
+    #[must_use]
+    pub const fn can_mount_empty(self) -> bool {
+        matches!(self, Self::Damaged | Self::Newer)
+    }
 }
 
 #[cfg(test)]

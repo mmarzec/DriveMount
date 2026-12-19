@@ -262,3 +262,39 @@ fn a_save_killed_half_way_leaves_the_previous_image() {
     assert!(!files.temporary().exists());
     assert_eq!(contents(&load(&files).unwrap().unwrap()), vec![3; 10]);
 }
+
+/// FR-RAM-11: a new folder takes the image with it, made first if it is the default one; the same
+/// folder written another way, or no image, moves nothing.
+#[test]
+fn a_new_folder_takes_the_image_and_the_same_one_moves_nothing() {
+    let root = tempfile::tempdir().unwrap();
+    let chosen = ImageFiles::new(root.path().join("chosen"), false, "id");
+    fs::create_dir(chosen.folder()).unwrap();
+    let default = ImageFiles::new(root.path().join("ramdisks").join("id"), true, "id");
+    let mover: drivemount_ram::Replace = |from, to| fs::rename(from, to);
+
+    chosen.move_to(&default, mover).unwrap();
+    assert!(!default.folder().exists(), "no image: nothing to move");
+
+    chosen
+        .save(&disk(5, 100).snapshot(), meta(1), |_| {})
+        .unwrap();
+    let same = ImageFiles::new(root.path().join("CHOSEN").join(""), false, "id");
+    chosen
+        .move_to(&same, |_, _| panic!("moved onto itself"))
+        .unwrap();
+
+    chosen.move_to(&default, mover).unwrap();
+    assert!(!chosen.image().exists());
+    assert_eq!(contents(&load(&default).unwrap().unwrap()), [5; 100]);
+
+    // An older image where it goes is replaced; a failed move leaves the image where it was.
+    chosen
+        .save(&disk(6, 100).snapshot(), meta(2), |_| {})
+        .unwrap();
+    let refused = chosen.move_to(&default, |_, _| Err(std::io::Error::other("full")));
+    assert!(refused.is_err());
+    assert_eq!(contents(&load(&chosen).unwrap().unwrap()), [6; 100]);
+    chosen.move_to(&default, mover).unwrap();
+    assert_eq!(contents(&load(&default).unwrap().unwrap()), [6; 100]);
+}

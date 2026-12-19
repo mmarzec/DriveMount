@@ -214,6 +214,10 @@ pub(super) struct ProfileItem {
     pub folder: String,
     /// Whether it can be deleted.
     pub can_delete: bool,
+    /// While its image loads, how far it has got, 0 to 100 (FR-RAM-07).
+    pub loading: Option<u8>,
+    /// Whether *Mount empty* is offered: its image could not be used (FR-RAM-07, OD-12).
+    pub can_mount_empty: bool,
 }
 
 /// What a list item is.
@@ -282,8 +286,10 @@ pub(super) struct ListState {
     externals: Vec<ExternalDrive>,
     /// The room left on each mounted drive, by profile, and the letter it was read on.
     space: HashMap<Uuid, (DriveLetter, DriveSpace)>,
-    /// The mounted RAM disks that hold data (FR-RAM-04).
+    /// The mounted RAM disks that hold data (FR-RAM-04), and those connecting whose image does.
     holding_data: HashSet<Uuid>,
+    /// The RAM disks loading their images, and how far they have got (FR-RAM-07).
+    loading: HashMap<Uuid, u8>,
 }
 
 impl ListState {
@@ -404,23 +410,41 @@ impl ListState {
         {
             self.space.remove(&event.id);
         }
-        // What a disk held went with its drive.
-        if live.is_none() {
+        // What a disk held went with its drive. While it connects, its image may already hold
+        // something, which it will hold once mounted.
+        let connecting = matches!(event.state, MountState::Connecting);
+        if live.is_none() && !connecting {
             self.holding_data.remove(&event.id);
+        }
+        if !connecting {
+            self.loading.remove(&event.id);
         }
         notice
     }
 
     /// Whether a mounted RAM disk holds data, as the engine follows it.
     pub(super) fn set_holds_data(&mut self, id: Uuid, holds_data: bool) {
-        let mounted = self
-            .status
-            .get(&id)
-            .is_some_and(|(state, detail)| live_letter(state, *detail).is_some());
+        let mounted = self.status.get(&id).is_some_and(|(state, detail)| {
+            live_letter(state, *detail).is_some() || matches!(state, MountState::Connecting)
+        });
         if holds_data && mounted {
             self.holding_data.insert(id);
         } else {
             self.holding_data.remove(&id);
+        }
+    }
+
+    /// How far a connecting RAM disk's image has loaded, as the engine follows it; `None` once it
+    /// is done.
+    pub(super) fn set_loading(&mut self, id: Uuid, loading: Option<u8>) {
+        let connecting = matches!(self.status.get(&id), Some((MountState::Connecting, _)));
+        match loading {
+            Some(percent) if connecting => {
+                self.loading.insert(id, percent);
+            }
+            _ => {
+                self.loading.remove(&id);
+            }
         }
     }
 
@@ -710,6 +734,13 @@ impl ListState {
                 Protocol::Smb(smb) => smb.sub_path.clone(),
                 Protocol::Sftp(_) | Protocol::Nfs(_) | Protocol::Ram(_) => String::new(),
             },
+            loading: matches!(state, MountState::Connecting)
+                .then(|| self.loading.get(&profile.id).copied())
+                .flatten(),
+            can_mount_empty: matches!(
+                &state,
+                MountState::Error(MountError::RamImage { problem, .. }) if problem.can_mount_empty()
+            ) && can_start,
             state,
             line,
             primary,

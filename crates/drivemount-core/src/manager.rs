@@ -106,6 +106,15 @@ pub trait RamDisks: Send + Sync + 'static {
     /// What the saved image of this RAM disk holds, in bytes counted as the disk counts them, or
     /// `None` if it has none. It may block, and is never called on an async worker thread.
     fn image_used(&self, profile: &Profile) -> Option<u64>;
+
+    /// Moves the image of the RAM disk `old` to where `new` keeps it, when Save changes its folder
+    /// (FR-RAM-11), and does nothing when either keeps no image, the folder is the same or there is
+    /// no image yet. It blocks, as [`image_used`](Self::image_used) does.
+    ///
+    /// # Errors
+    ///
+    /// The move failed, and the image is still where `old` keeps it.
+    fn move_image(&self, old: &Profile, new: &Profile) -> io::Result<()>;
 }
 
 /// A profile's state (spec §5.5).
@@ -188,6 +197,10 @@ pub enum ProfileChangeError {
     /// A secret that had to go could not be deleted. The file was not changed.
     #[error("the saved password could not be removed: {0}")]
     DeletingSecrets(#[source] io::Error),
+    /// A RAM disk's image could not be moved to its new folder (FR-RAM-11). Nothing was changed,
+    /// and the image is where it was.
+    #[error("the RAM disk's image could not be moved to its new folder: {0}")]
+    MovingImage(#[source] io::Error),
     /// The file could not be written. Secrets the change had no use for are gone, and nothing else
     /// changed, so this can be tried again.
     #[error(transparent)]

@@ -21,15 +21,17 @@ use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use drivemount_app::backend::{DriveFactory, SystemDriveLetters, SystemRamDisks};
 use drivemount_core::config::{Config, ConfigStore};
 use drivemount_core::manager::{ManagerParts, MountEvent, MountManager, MountState};
-use drivemount_core::profile::{Profile, Protocol, RamProfile};
+use drivemount_core::profile::{Persistence, Profile, Protocol, RamProfile};
+use drivemount_ram::{ImageFiles, ImageMeta, RamFs};
 use drivemount_vfs::{
-    DriveLetter, HostKeyDecision, HostKeyRequest, KbdIntRequest, LoginAnswer, LoginRequest,
-    MemorySecretStore, Prompter, Remember, Secret, SecretRequest, SecretStore, async_trait,
+    Bytes, Disposition, DriveLetter, HostKeyDecision, HostKeyRequest, KbdIntRequest, LoginAnswer,
+    LoginRequest, MemorySecretStore, MountError, OpenMode, Prompter, RamImageProblem, Remember,
+    RemoteFs, RemotePath, Secret, SecretRequest, SecretStore, async_trait,
 };
 use drivemount_win::drives::is_letter_free;
 use tempfile::TempDir;
@@ -472,4 +474,96 @@ async fn the_memory_goes_back_within_a_second_of_the_unmount() {
         "{} MiB still held a second after the unmount",
         (after - before) / MIB
     );
+}
+
+/// A mode 2 disk of `size_mib` whose image goes in `images`.
+fn kept_disk(name: &str, size_mib: u64, images: &Path) -> Profile {
+    let mut saved = ram_disk(name, size_mib, false);
+    let Protocol::Ram(ram) = &mut saved.protocol else {
+        unreachable!();
+    };
+    ram.persistence = Persistence::Snapshot { every_mins: None };
+    ram.image_dir = Some(images.to_owned());
+    saved
+}
+
+/// Saves an image of a disk holding `\Docs\Notes.txt` and a file of `big` bytes, as a save would.
+async fn save_image(files: &ImageFiles, big: usize) {
+    let fs = RamFs::new(1 << 30);
+    let path = |path: &str| RemotePath::new(path).unwrap();
+    fs.mkdir(&path("/Docs")).await.unwrap();
+    for (file, data) in [
+        ("/Docs/Notes.txt", b"hello".to_vec()),
+        ("/big", vec![7; big]),
+    ] {
+        let handle = fs
+            .open(&path(file), OpenMode::write(Disposition::CreateNew))
+            .await
+            .unwrap();
+        fs.write(&handle, 0, Bytes::from(data)).await.unwrap();
+        fs.close(handle).await.unwrap();
+    }
+    let meta = ImageMeta {
+        capacity: 1 << 30,
+        generation: 1,
+        saved_at: SystemTime::now(),
+    };
+    files.save(&fs.snapshot(), meta, |_| {}).unwrap();
+}
+
+/// FR-RAM-07 through a drive: a mode 2 disk comes up with what its image holds; a damaged image
+/// keeps it from mounting, with E-RAM-IMAGE, and stays as it was.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs WinFsp"]
+async fn a_mode_2_disk_mounts_with_its_image_and_not_with_a_damaged_one() {
+    let images = TempDir::new().unwrap();
+    let saved = kept_disk("RAM image M5-07", 64, images.path());
+    let id = saved.id;
+    let files = ImageFiles::new(images.path().to_owned(), false, id);
+    save_image(&files, 3 * MIB as usize).await;
+    let mut world = world(vec![saved]);
+
+    let letter = world.mounted(id).await;
+    let notes = tokio::task::block_in_place(|| {
+        fs::read_to_string(root(letter).join("Docs").join("Notes.txt")).unwrap()
+    });
+    assert_eq!(notes, "hello");
+    let big = tokio::task::block_in_place(|| fs::read(root(letter).join("big")).unwrap());
+    assert_eq!(big, vec![7; 3 * MIB as usize]);
+    world.unmounted(id).await;
+
+    let mut bytes = fs::read(files.image()).unwrap();
+    let middle = bytes.len() / 2;
+    bytes[middle] ^= 1;
+    fs::write(files.image(), &bytes).unwrap();
+    world.manager.mount(id).await.unwrap();
+    assert_eq!(world.next_event().await.state, MountState::Connecting);
+    let failed = world.next_event().await;
+    let MountState::Error(MountError::RamImage { problem, image, .. }) = failed.state else {
+        panic!("{failed:?}");
+    };
+    assert_eq!(problem, RamImageProblem::Damaged);
+    assert_eq!(image, files.image());
+    assert_eq!(fs::read(files.image()).unwrap(), bytes, "kept as it was");
+}
+
+/// FR-RAM-07: an image bigger than the disk refuses the mount with E-RAM-FULL.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs WinFsp"]
+async fn an_image_bigger_than_the_disk_does_not_mount() {
+    let images = TempDir::new().unwrap();
+    let saved = kept_disk("RAM too big M5-07", 16, images.path());
+    let id = saved.id;
+    let files = ImageFiles::new(images.path().to_owned(), false, id);
+    save_image(&files, 17 * MIB as usize).await;
+    let mut world = world(vec![saved]);
+
+    world.manager.mount(id).await.unwrap();
+    assert_eq!(world.next_event().await.state, MountState::Connecting);
+    let failed = world.next_event().await;
+    let MountState::Error(MountError::RamFull { needs, size, .. }) = failed.state else {
+        panic!("{failed:?}");
+    };
+    assert_eq!(size, 16 * MIB);
+    assert!(needs > 17 * MIB, "{needs}");
 }

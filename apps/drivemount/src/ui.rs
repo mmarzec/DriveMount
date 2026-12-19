@@ -173,6 +173,9 @@ pub enum UiCommand {
     /// Save a mode 2 RAM disk's image now (FR-RAM-05). The page offers it only once this DriveMount
     /// saves images (`SAVES_RAM_IMAGES`, M5-08).
     SaveNow(Uuid),
+    /// Set a RAM disk's image aside as `<id>.dmram.bad` and mount it empty (FR-RAM-07, OD-12): its
+    /// page offers it after E-RAM-IMAGE for a damaged or newer image.
+    MountEmpty(Uuid),
     /// Open the folder of `known_hosts` with the file selected (spec §7.4.3).
     OpenFileLocation(PathBuf),
     /// Delete a profile. The user has been asked.
@@ -551,6 +554,13 @@ impl MainUi {
         self.inner.list.borrow_mut().set_holds_data(id, holds_data);
     }
 
+    /// How far a connecting RAM disk's image has loaded, for its row's *Loading… 40%*; `None` once
+    /// it is done (FR-RAM-07). The engine says so as it changes.
+    pub fn set_ram_loading(&self, id: Uuid, loading: Option<u8>) {
+        self.inner.list.borrow_mut().set_loading(id, loading);
+        self.inner.refresh();
+    }
+
     /// The answer to [`UiCommand::FindFreeLetters`].
     pub fn set_free_letters(&self, letters: Vec<DriveLetter>) {
         self.inner.set_free_letters(letters);
@@ -743,6 +753,7 @@ fn connect(window: &MainWindow, inner: &Rc<Inner>) {
     window.on_page_open_drive(on(Inner::open_selected));
     window.on_page_copy_path(on(Inner::copy_path_selected));
     window.on_page_save_now(on(Inner::save_now_selected));
+    window.on_page_mount_empty(on(Inner::mount_empty_selected));
 
     window.on_settings_back(on(Inner::close_settings));
     window.on_settings_changed(on(Inner::settings_changed));
@@ -1323,6 +1334,15 @@ impl Inner {
         }
     }
 
+    /// *Mount empty* on a RAM disk's page, after E-RAM-IMAGE (FR-RAM-07).
+    fn mount_empty_selected(&self) {
+        if let Some(Body::Profile(row)) = self.selected_item().map(|item| item.body)
+            && row.can_mount_empty
+        {
+            self.send(UiCommand::MountEmpty(row.id));
+        }
+    }
+
     /// *Copy path* on an external drive's page.
     fn copy_path_selected(&self) {
         if let Some(Body::External(drive)) = self.selected_item().map(|item| item.body) {
@@ -1719,24 +1739,32 @@ fn list_entry(
                     Primary::Retry => PrimaryAction::Retry,
                 },
                 primary_enabled: row.primary_enabled,
-                has_space: row.space.is_some(),
+                // While its image loads, a RAM disk's bar and text say how far it has got, where
+                // a mounted drive's say how full it is (FR-RAM-07).
+                has_space: row.space.is_some() || row.loading.is_some(),
                 #[expect(
                     clippy::cast_possible_truncation,
                     reason = "a share from 0 to 1, for a bar"
                 )]
-                space_used: row.space.map_or(0.0, |space| space.used() as f32),
-                space_text: row.space.map_or_else(SharedString::new, |space| {
-                    texts.invoke_space_free(
-                        size_text(space.free).into(),
-                        size_text(space.total).into(),
-                    )
-                }),
+                space_used: match row.loading {
+                    Some(percent) => f32::from(percent) / 100.0,
+                    None => row.space.map_or(0.0, |space| space.used() as f32),
+                },
+                space_text: match row.loading {
+                    Some(percent) => texts.invoke_ram_loading(i32::from(percent)),
+                    None => row.space.map_or_else(SharedString::new, |space| {
+                        texts.invoke_space_free(
+                            size_text(space.free).into(),
+                            size_text(space.total).into(),
+                        )
+                    }),
+                },
                 space_level: match row.space.map(DriveSpace::level) {
                     None | Some(SpaceLevel::Fine) => BarLevel::Fine,
                     Some(SpaceLevel::Low) => BarLevel::Low,
                     Some(SpaceLevel::Critical) => BarLevel::Critical,
                 },
-                space_is_stale: row.space_is_stale,
+                space_is_stale: row.space_is_stale && row.loading.is_none(),
                 can_open: row.can_open,
                 can_edit: true,
                 can_delete: row.can_delete,
@@ -1815,6 +1843,7 @@ fn page_view(texts: &Texts<'_>, list: &ListState, item: &Item) -> PageView {
                     view.problem = shown.text;
                     view.problem_hint = shown.hint;
                     view.problem_is_error = true;
+                    view.can_mount_empty = row.can_mount_empty;
                 }
                 line => {
                     let (text, is_problem) = line_text(texts, line, &own);

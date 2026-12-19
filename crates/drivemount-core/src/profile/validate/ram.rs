@@ -248,8 +248,10 @@ pub(super) fn size_range_text(max_mib: Option<u64>) -> String {
     }
 }
 
-/// Bytes rounded up, so a size of what is shown is always enough.
-pub(super) fn bytes_text_up(bytes: u64) -> String {
+/// Bytes as the form shows sizes, rounded up, so a size of what is shown is always enough: what an
+/// image holds ("4.1 GB").
+#[must_use]
+pub fn bytes_text_up(bytes: u64) -> String {
     bytes_text(bytes, Rounding::Up)
 }
 

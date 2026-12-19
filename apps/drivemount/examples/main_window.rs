@@ -410,6 +410,7 @@ drive_letter = "M"
             }
             UiCommand::CancelTest { .. }
             | UiCommand::SaveNow(_)
+            | UiCommand::MountEmpty(_)
             | UiCommand::OpenFileLocation(_)
             | UiCommand::OpenInExplorer(..)
             | UiCommand::CopyText(_)

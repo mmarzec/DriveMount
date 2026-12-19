@@ -352,6 +352,9 @@ impl DriveLetters for Letters {
 struct Ram {
     physical_memory: Mutex<Option<u64>>,
     images: Mutex<HashMap<Uuid, u64>>,
+    /// Each move asked for, as the old folder and the new one.
+    moves: Mutex<Vec<(Option<PathBuf>, Option<PathBuf>)>>,
+    moving_fails: Mutex<bool>,
 }
 
 impl Default for Ram {
@@ -359,6 +362,8 @@ impl Default for Ram {
         Self {
             physical_memory: Mutex::new(Some(16 << 30)),
             images: Mutex::new(HashMap::new()),
+            moves: Mutex::new(Vec::new()),
+            moving_fails: Mutex::new(false),
         }
     }
 }
@@ -370,6 +375,18 @@ impl RamDisks for Ram {
 
     fn image_used(&self, profile: &Profile) -> Option<u64> {
         self.images.lock().unwrap().get(&profile.id).copied()
+    }
+
+    fn move_image(&self, old: &Profile, new: &Profile) -> io::Result<()> {
+        let folder = |profile: &Profile| match &profile.protocol {
+            Protocol::Ram(ram) => ram.image_dir.clone(),
+            _ => None,
+        };
+        if *self.moving_fails.lock().unwrap() {
+            return Err(io::Error::other("the new folder is full"));
+        }
+        self.moves.lock().unwrap().push((folder(old), folder(new)));
+        Ok(())
     }
 }
 
@@ -2352,6 +2369,50 @@ async fn a_ram_disk_shrinks_only_to_what_its_image_holds() {
     assert_eq!(world.profile_in_the_file(id), smaller);
 }
 
+/// FR-RAM-11: Save moves the image before the file names its new folder, and puts it back if the
+/// file cannot be written.
+#[tokio::test]
+async fn a_new_image_folder_takes_the_image_with_it_or_changes_nothing() {
+    let profile = a_ram_disk("Scratch", 64);
+    let id = profile.id;
+    let world = world(vec![profile.clone()]);
+    let mut moved = profile.clone();
+    let new = world.folder.path().join("images");
+    fs::create_dir(&new).unwrap();
+    ram_mut(&mut moved).image_dir = Some(new.clone());
+
+    *world.ram.moving_fails.lock().unwrap() = true;
+    let refused = world.manager.save(moved.clone(), Vec::new()).await;
+    assert!(
+        matches!(refused, Err(ProfileChangeError::MovingImage(_))),
+        "{refused:?}"
+    );
+    assert_eq!(world.profile_in_the_file(id), profile);
+
+    *world.ram.moving_fails.lock().unwrap() = false;
+    let path = path_in(&world.folder);
+    let good = fs::read(&path).unwrap();
+    fs::remove_file(&path).unwrap();
+    fs::create_dir(&path).unwrap();
+    let refused = world.manager.save(moved.clone(), Vec::new()).await;
+    assert!(
+        matches!(refused, Err(ProfileChangeError::Save(_))),
+        "{refused:?}"
+    );
+    assert_eq!(
+        *world.ram.moves.lock().unwrap(),
+        [(None, Some(new.clone())), (Some(new.clone()), None)],
+        "moved, then moved back"
+    );
+
+    fs::remove_dir(&path).unwrap();
+    fs::write(&path, good).unwrap();
+    world.ram.moves.lock().unwrap().clear();
+    world.manager.save(moved.clone(), Vec::new()).await.unwrap();
+    assert_eq!(world.profile_in_the_file(id), moved);
+    assert_eq!(*world.ram.moves.lock().unwrap(), [(None, Some(new))]);
+}
+
 /// The image is the saved profile's: one that only now becomes a RAM disk has none.
 #[tokio::test]
 async fn a_new_ram_disk_has_no_image_to_fit() {
@@ -3255,7 +3316,10 @@ async fn a_mounted_ram_disk_says_what_it_holds_until_it_is_unmounted() {
     world.mounted(id).await;
     let mut status = world.manager.ram_status(id).expect("mounted");
     assert!(!status.borrow_and_update().holds_data);
-    ram.send_replace(RamStatus { holds_data: true });
+    ram.send_replace(RamStatus {
+        holds_data: true,
+        loading: None,
+    });
     assert!(status.has_changed().unwrap());
     assert!(status.borrow().holds_data);
 
@@ -3266,6 +3330,62 @@ async fn a_mounted_ram_disk_says_what_it_holds_until_it_is_unmounted() {
         world.manager.ram_status(id).is_none(),
         "gone with the drive"
     );
+}
+
+/// FR-RAM-07: while a RAM disk's image loads, during *Connecting*, the row can follow how far it
+/// has got. A cancel takes that away with the attempt.
+#[tokio::test]
+async fn a_ram_disk_can_be_followed_while_it_loads() {
+    let profile = a_ram_disk("Scratch", 4096);
+    let id = profile.id;
+    let world = world(vec![profile.clone()]);
+    let folder = world.folder;
+    let ram = watch::Sender::new(RamStatus::default());
+    let mut world = world_from_with(
+        folder,
+        Mock {
+            ram: Some(ram.clone()),
+            ..Mock::default()
+        },
+    );
+    world.hanging(id).await;
+    let status = world.manager.ram_status(id).expect("loading");
+    ram.send_replace(RamStatus {
+        holds_data: false,
+        loading: Some(40),
+    });
+    assert_eq!(status.borrow().loading, Some(40));
+
+    world.manager.cancel(id);
+    assert_eq!(world.next_state().await, MountState::Disconnected);
+    assert!(world.manager.ram_status(id).is_none());
+}
+
+/// FR-RAM-08, spec §5.11: at mount, a mode 2 disk's image folder may not be on a letter that one
+/// of DriveMount's drives holds now, which the file's own checks cannot know.
+#[tokio::test]
+async fn a_ram_disk_does_not_mount_with_its_image_folder_on_a_held_letter() {
+    let auto = named("Auto");
+    let auto_id = auto.id;
+    let mut disk = a_ram_disk("Scratch", 64);
+    let ram = ram_mut(&mut disk);
+    ram.persistence = Persistence::Snapshot { every_mins: None };
+    // As a hand-edited file could have it; Save would refuse it once Z: is held.
+    ram.image_dir = Some(PathBuf::from(r"Z:\images"));
+    let disk_id = disk.id;
+    let mut world = world(vec![auto, disk]);
+    world.mounted(auto_id).await;
+    assert_eq!(world.manager.held_letters(), [letter('Z')]);
+
+    let refused = world.manager.mount(disk_id).await;
+    let Err(MountRefused::Invalid(errors)) = refused else {
+        panic!("{refused:?}");
+    };
+    let fields: Vec<_> = errors
+        .iter()
+        .map(|error| (error.field, error.problem))
+        .collect();
+    assert_eq!(fields, [(Field::ImageFolder, Problem::FolderOnDriveMount)]);
 }
 
 #[tokio::test]

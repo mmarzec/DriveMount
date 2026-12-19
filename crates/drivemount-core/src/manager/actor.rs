@@ -25,7 +25,7 @@ use super::{
     may_mount_while_read_only,
 };
 use crate::config::{LetterConflict, Settings};
-use crate::profile::{DriveChoice, Profile};
+use crate::profile::{DriveChoice, Field, FieldError, Profile, Protocol, check_image_dir};
 
 /// What the manager sends to a profile's task. Cancel is not here: it has to get through at once, so
 /// it is the token in [`ActorHandle`](super::ActorHandle).
@@ -222,7 +222,12 @@ impl Actor {
         self.set(MountState::Connecting, None);
         answer(reply, Ok(()));
 
-        let connecting = connect(Arc::clone(&self.shared), profile, settings);
+        let connecting = connect(
+            Arc::clone(&self.shared),
+            Arc::clone(&self.ram),
+            profile,
+            settings,
+        );
         let finished = {
             tokio::pin!(connecting);
             loop {
@@ -284,6 +289,18 @@ impl Actor {
         let invalid = config.invalid_profiles(self.shared.ram.physical_memory());
         if let Some((_, errors)) = invalid.into_iter().find(|(id, _)| *id == self.id) {
             return Err(MountRefused::Invalid(errors));
+        }
+        // The checks above know every profile's letter; the folder may not be on one held now
+        // either, as reading an image from DriveMount's own drive could hang it (FR-RAM-08).
+        if let Protocol::Ram(ram) = &profile.protocol
+            && ram.persistence.has_image()
+            && let Some(dir) = &ram.image_dir
+            && let Err(problem) = check_image_dir(dir, self.shared.allocator.held(), |_| Ok(()))
+        {
+            return Err(MountRefused::Invalid(vec![FieldError {
+                field: Field::ImageFolder,
+                problem,
+            }]));
         }
         Ok((profile.clone(), config.settings.clone()))
     }
@@ -573,12 +590,16 @@ impl Actor {
 /// at any point, cancels the mount.
 async fn connect(
     shared: Arc<Shared>,
+    ram: RamSlot,
     profile: Profile,
     settings: Settings,
 ) -> Result<Connected, MountError> {
     let conflict = settings.letter_conflict;
     let mut allocation = allocate(&shared, profile.drive, conflict, Vec::new()).await?;
     let backend = create_backend(&shared, &profile, &settings).await?;
+    // A RAM disk's image loads during the mount, and the row follows how far it has got
+    // (FR-RAM-07). Leaving *Connecting* clears it again.
+    *ram.lock().unwrap_or_else(PoisonError::into_inner) = backend.ram_status();
     let mut tried = Vec::new();
     loop {
         let letter = allocation.letter();

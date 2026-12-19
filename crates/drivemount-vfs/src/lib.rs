@@ -35,7 +35,7 @@ pub use cache::CachedFs;
 pub use deadline::DeadlineFs;
 pub use error::{
     ChangedHostKey, ConnectError, FsError, FsResult, MountError, OtherSmbConnection,
-    RevokedHostKey, SmbCredentialConflict,
+    RamImageProblem, RevokedHostKey, SmbCredentialConflict,
 };
 #[cfg(feature = "testing")]
 pub use memfs::MemFs;

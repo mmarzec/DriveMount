@@ -47,13 +47,16 @@ pub enum Health {
     Lost(String),
 }
 
-/// What a mounted RAM disk says about itself (spec §5.4), for the questions of spec §7.4.4 and the
-/// connection page. Loading and saving progress and the time of the last save come with M5-07/08.
+/// What a RAM disk says about itself (spec §5.4), for the questions of spec §7.4.4, the row and the
+/// connection page: from when its backend is made, while it loads, and while it is mounted. Saving
+/// progress and the time of the last save come with M5-08.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct RamStatus {
     /// Whether anything is on the disk: a file or folder, even an empty one. Unmounting a disk in
     /// mode *None* that holds data asks first (FR-RAM-04).
     pub holds_data: bool,
+    /// While its image loads, how far it has got, 0 to 100: the row's *Loading… 40%* (FR-RAM-07).
+    pub loading: Option<u8>,
 }
 
 /// A mount the manager can start and stop. There are two kinds: a WinFsp drive hosting a
@@ -100,7 +103,9 @@ pub trait MountBackend: Send + Sync + 'static {
         false
     }
 
-    /// Follows what a mounted RAM disk holds. `None` for every other drive, and before the mount.
+    /// Follows what a RAM disk holds, and how far its image has loaded. The manager asks for it as
+    /// soon as the backend is made, so it may be asked before [`mount`](Self::mount). `None` for
+    /// every other drive.
     fn ram_status(&self) -> Option<watch::Receiver<RamStatus>> {
         None
     }

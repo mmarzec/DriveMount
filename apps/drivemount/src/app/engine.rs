@@ -16,16 +16,18 @@ use drivemount_core::config::Settings;
 use drivemount_core::manager::{
     MountEvent, MountManager, MountRefused, MountState, ProfileChangeError,
 };
-use drivemount_vfs::DriveLetter;
+use drivemount_core::profile::Protocol;
+use drivemount_vfs::{DriveLetter, RamStatus};
 use drivemount_win::drives::is_letter_free;
-use drivemount_win::shell;
+use drivemount_win::{files, shell};
 use tokio::runtime::Handle;
 use tokio::sync::broadcast::{self, error::RecvError};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio::task::AbortHandle;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
+use crate::backend::ram_image_files;
 use crate::logging::LogLevelControl;
 use crate::ui::{
     ActionFailure, MainUi, TakeOverRefused, TypedSecrets, UiCommand, WINFSP_DOWNLOAD_URL,
@@ -154,8 +156,9 @@ async fn follow_events(
     }
 }
 
-/// Tells the window what each mounted RAM disk holds, for the questions of spec §7.4.4
-/// (FR-RAM-04): from when it is mounted until it is not. `following` has a task per disk.
+/// Tells the window what each RAM disk holds, for the questions of spec §7.4.4 (FR-RAM-04), and
+/// how far its image has loaded, for its row (FR-RAM-07): from when it starts connecting until it
+/// is gone. `following` has a task per disk.
 fn follow_ram(
     manager: &MountManager,
     to_ui: &ToUi,
@@ -164,39 +167,77 @@ fn follow_ram(
 ) {
     let id = event.id;
     match event.state {
-        MountState::Mounted => {
+        MountState::Connecting | MountState::Mounted => {
+            // A new attempt is another backend, with its own status.
+            if matches!(event.state, MountState::Connecting)
+                && let Some(task) = following.remove(&id)
+            {
+                task.abort();
+            }
             if following.get(&id).is_some_and(|task| !task.is_finished()) {
                 return;
             }
-            let Some(mut status) = manager.ram_status(id) else {
-                return;
-            };
-            let to_ui = Arc::clone(to_ui);
+            let (manager, to_ui) = (manager.clone(), Arc::clone(to_ui));
             let task = tokio::spawn(async move {
-                let mut told = None;
-                loop {
-                    let holds_data = status.borrow_and_update().holds_data;
-                    if told != Some(holds_data) {
-                        told = Some(holds_data);
-                        to_ui(Box::new(move |ui| ui.set_ram_holds_data(id, holds_data)));
-                        // Whatever changed meanwhile is read after the pause.
-                        tokio::time::sleep(RAM_STATUS_PACE).await;
-                        continue;
-                    }
-                    // The disk is gone.
-                    if status.changed().await.is_err() {
-                        return;
-                    }
-                }
+                let Some(status) = ram_status_of(&manager, id).await else {
+                    return;
+                };
+                pass_on(status, id, &to_ui).await;
             });
             following.insert(id, task.abort_handle());
         }
         // Still the same drive.
         MountState::Unmounting | MountState::Reconnecting => {}
-        MountState::Disconnected | MountState::Connecting | MountState::Error(_) => {
+        MountState::Disconnected | MountState::Error(_) => {
             if let Some(task) = following.remove(&id) {
                 task.abort();
             }
+        }
+    }
+}
+
+/// The status of a RAM disk's backend. While it connects, the manager has it only once the backend
+/// is made, so it is looked for until then. `None` for any other drive, or once the attempt is over.
+async fn ram_status_of(manager: &MountManager, id: Uuid) -> Option<watch::Receiver<RamStatus>> {
+    let config = manager.config().await;
+    let profile = config.profiles.iter().find(|p| p.id == id)?;
+    if !matches!(profile.protocol, Protocol::Ram(_)) {
+        return None;
+    }
+    loop {
+        if let Some(status) = manager.ram_status(id) {
+            return Some(status);
+        }
+        let state = manager.status(id).map(|event| event.state);
+        if !matches!(state, Some(MountState::Connecting | MountState::Mounted)) {
+            return None;
+        }
+        tokio::time::sleep(RAM_STATUS_PACE).await;
+    }
+}
+
+/// Passes on what changes in `status`, at most once per [`RAM_STATUS_PACE`], until the disk goes.
+async fn pass_on(mut status: watch::Receiver<RamStatus>, id: Uuid, to_ui: &ToUi) {
+    let mut told: Option<RamStatus> = None;
+    loop {
+        let now = *status.borrow_and_update();
+        if told != Some(now) {
+            if told.map(|told| told.loading) != Some(now.loading) {
+                to_ui(Box::new(move |ui| ui.set_ram_loading(id, now.loading)));
+            }
+            if told.map(|told| told.holds_data) != Some(now.holds_data) {
+                to_ui(Box::new(move |ui| {
+                    ui.set_ram_holds_data(id, now.holds_data)
+                }));
+            }
+            told = Some(now);
+            // Whatever changed meanwhile is read after the pause.
+            tokio::time::sleep(RAM_STATUS_PACE).await;
+            continue;
+        }
+        // The disk is gone.
+        if status.changed().await.is_err() {
+            return;
         }
     }
 }
@@ -301,6 +342,42 @@ async fn mount(manager: &MountManager, to_ui: &ToUi, id: Uuid) {
         Err(MountRefused::Busy) => debug!(%id, "already in use"),
         Err(error) => {
             warn!(%id, %error, "a mount did not start");
+            let failure = ActionFailure::Mount(error.to_string());
+            show_failure(to_ui, Some(failure));
+        }
+    }
+}
+
+/// *Mount empty* (FR-RAM-07, OD-12): the image goes aside as `<id>.dmram.bad`, replacing an older
+/// one, and the disk mounts with nothing on it. If it cannot be set aside, nothing is mounted: an
+/// empty disk's next save would replace it.
+async fn mount_empty(manager: &MountManager, to_ui: &ToUi, id: Uuid) {
+    let config = manager.config().await;
+    let files = config
+        .profiles
+        .iter()
+        .find(|p| p.id == id)
+        .and_then(|profile| {
+            let Protocol::Ram(ram) = &profile.protocol else {
+                return None;
+            };
+            ram_image_files(id, ram, files::replace)
+        });
+    let Some(files) = files else {
+        warn!(%id, "Mount empty for a disk with no image");
+        return;
+    };
+    let bad = files.bad();
+    let set_aside = tokio::task::spawn_blocking(move || files.set_aside())
+        .await
+        .unwrap_or_else(|error| Err(io::Error::other(error.to_string())));
+    match set_aside {
+        Ok(()) => {
+            info!(%id, bad = %bad.display(), "set the RAM disk's image aside");
+            mount(manager, to_ui, id).await;
+        }
+        Err(error) => {
+            warn!(%id, %error, "could not set the RAM disk's image aside");
             let failure = ActionFailure::Mount(error.to_string());
             show_failure(to_ui, Some(failure));
         }
@@ -416,6 +493,9 @@ impl Engine {
             }
             UiCommand::Mount(id) => {
                 tokio::spawn(async move { mount(&manager, &to_ui, id).await });
+            }
+            UiCommand::MountEmpty(id) => {
+                tokio::spawn(async move { mount_empty(&manager, &to_ui, id).await });
             }
             // FR-SMB-10: the drive goes first, so that a refusal saves nothing; then the profile is
             // saved as Save would, and mounted on the letter the drive left.

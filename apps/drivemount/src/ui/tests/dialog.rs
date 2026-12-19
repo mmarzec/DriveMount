@@ -487,7 +487,7 @@ fn a_refused_save_marks_the_box_and_keeps_what_was_typed() {
 #[test]
 fn every_way_a_save_can_fail_says_so_and_can_be_tried_again() {
     let io_error = || io::Error::other("detail for the log");
-    let cases: [(ProfileChangeError, &str); 5] = [
+    let cases: [(ProfileChangeError, &str); 6] = [
         (
             ProfileChangeError::StoringSecret(io_error()),
             "The connection was saved, but its password could not be remembered.",
@@ -495,6 +495,10 @@ fn every_way_a_save_can_fail_says_so_and_can_be_tried_again() {
         (
             ProfileChangeError::DeletingSecrets(io_error()),
             "Nothing was saved, as the saved password could not be removed.",
+        ),
+        (
+            ProfileChangeError::MovingImage(io_error()),
+            "Nothing was saved, as the disk's image could not be moved to the new folder. See the log for details.",
         ),
         (
             ProfileChangeError::ConnectionFieldsLocked,

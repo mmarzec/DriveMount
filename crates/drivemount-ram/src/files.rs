@@ -212,6 +212,34 @@ impl ImageFiles {
             other => other,
         }
     }
+
+    /// Moves the image to `to`'s folder, for a disk whose folder Save changes (FR-RAM-11), with
+    /// `mover`, which may have to copy it to another volume. `to`'s folder is made if it is the
+    /// default one. An image already there is replaced: the one being moved is newer. Nothing
+    /// happens when there is no image or the folder is the same. A `.bad` stays where it is.
+    ///
+    /// # Errors
+    ///
+    /// What the disk says. The image is still in this folder.
+    pub fn move_to(&self, to: &Self, mover: Replace) -> io::Result<()> {
+        if same_folder(&self.folder, &to.folder) || !self.image().try_exists()? {
+            return Ok(());
+        }
+        if to.default_folder {
+            fs::create_dir_all(&to.folder)?;
+        }
+        mover(&self.image(), &to.image())
+    }
+}
+
+/// Whether two paths name one folder as Windows sees them: case and a final separator aside.
+fn same_folder(a: &Path, b: &Path) -> bool {
+    let plain = |path: &Path| {
+        path.to_string_lossy()
+            .trim_end_matches(['\\', '/'])
+            .to_lowercase()
+    };
+    plain(a) == plain(b)
 }
 
 #[cfg(test)]

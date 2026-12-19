@@ -23,8 +23,8 @@ use drivemount_vfs::{DriveLetter, RemotePath, Secret};
 use thiserror::Error;
 
 pub use self::ram::{
-    SizeWarning, check_image_dir, check_persistence, check_ram_size, max_ram_mib, memory_text,
-    probe_image_dir, ram_size_warning, size_text,
+    SizeWarning, bytes_text_up, check_image_dir, check_persistence, check_ram_size, max_ram_mib,
+    memory_text, probe_image_dir, ram_size_warning, size_text,
 };
 use super::paste::split_host;
 use super::{

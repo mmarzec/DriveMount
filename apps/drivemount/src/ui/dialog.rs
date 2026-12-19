@@ -842,6 +842,9 @@ impl Inner {
                 Err(ProfileChangeError::DeletingSecrets(_)) => {
                     dialog.message = texts.invoke_secret_not_removed();
                 }
+                Err(ProfileChangeError::MovingImage(_)) => {
+                    dialog.message = texts.invoke_image_not_moved();
+                }
                 Err(
                     ProfileChangeError::Save(_)
                     | ProfileChangeError::Failed(_)

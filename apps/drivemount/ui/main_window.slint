@@ -243,6 +243,7 @@ export component MainWindow inherits Window {
     callback page-open-drive();
     callback page-copy-path();
     callback page-save-now();
+    callback page-mount-empty();
 
     callback settings-back();
     callback settings-changed();
@@ -706,6 +707,9 @@ export component MainWindow inherits Window {
                     }
                     save-now => {
                         root.page-save-now();
+                    }
+                    mount-empty => {
+                        root.page-mount-empty();
                     }
                 }
 

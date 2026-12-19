@@ -4,7 +4,10 @@
 //! `ui/texts.slint`, as `@tr` is only there. M2-04's toasts should take theirs from here.
 
 use drivemount_core::config::{ReadOnlyReason, SettingProblem};
-use drivemount_vfs::{ConnectError, DriveLetter, MountError, SmbCredentialConflict};
+use drivemount_core::profile::{MIB, bytes_text_up, size_text};
+use drivemount_vfs::{
+    ConnectError, DriveLetter, MountError, RamImageProblem, SmbCredentialConflict,
+};
 use slint::SharedString;
 
 use super::Texts;
@@ -64,6 +67,49 @@ pub fn shown_error_among(texts: &Texts<'_>, error: &MountError, own: &[DriveLett
         MountError::WinFspMissing => {
             ShownError::new("E-WINFSP-MISSING", texts.invoke_winfsp_missing(), None)
         }
+        MountError::RamImage {
+            letter,
+            problem,
+            image,
+        } => {
+            let letter = SharedString::from(letter.to_string());
+            match problem {
+                RamImageProblem::FolderMissing => ShownError::new(
+                    "E-RAM-IMAGE",
+                    texts.invoke_ram_folder_missing(
+                        image.parent().unwrap_or(image).display().to_string().into(),
+                    ),
+                    Some(texts.invoke_ram_folder_missing_hint()),
+                ),
+                RamImageProblem::Damaged | RamImageProblem::Newer => {
+                    let text = if *problem == RamImageProblem::Damaged {
+                        texts.invoke_ram_image_damaged(letter)
+                    } else {
+                        texts.invoke_ram_image_newer(letter)
+                    };
+                    let name = image.file_name().map(|name| name.to_string_lossy());
+                    let bad = format!("{}.bad", name.unwrap_or_default());
+                    ShownError::new(
+                        "E-RAM-IMAGE",
+                        text,
+                        Some(texts.invoke_ram_image_kept(bad.into())),
+                    )
+                }
+            }
+        }
+        MountError::RamFull {
+            letter,
+            needs,
+            size,
+        } => ShownError::new(
+            "E-RAM-FULL",
+            texts.invoke_ram_full(
+                letter.to_string().into(),
+                bytes_text_up(*needs).into(),
+                size_text(*size / MIB).into(),
+            ),
+            Some(texts.invoke_ram_full_hint()),
+        ),
         // The manager keeps the drive mounted on this; it is no row's error (FR-SMB-04).
         MountError::FilesOpen(_) | MountError::Other(_) => internal(texts),
     }

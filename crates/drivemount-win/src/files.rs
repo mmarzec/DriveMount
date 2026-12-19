@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! Replacing a file in one step, for RAM disk images (spec §5.11, ADR-0006).
+//! Replacing and moving files, for RAM disk images (spec §5.11, ADR-0006).
 
 use std::io;
 use std::path::Path;
 
 use windows::Win32::Storage::FileSystem::{
-    MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+    MOVEFILE_COPY_ALLOWED, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
 };
 use windows::core::PCWSTR;
 
@@ -27,6 +27,25 @@ pub fn replace(from: &Path, to: &Path) -> io::Result<()> {
             PCWSTR(from.as_ptr()),
             PCWSTR(to.as_ptr()),
             MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    }
+    .map_err(|error| os_error(&error))
+}
+
+/// Moves `from` to `to`, replacing it, also to another volume, where Windows copies it and then
+/// deletes `from`; returns once that is on the disk. A copy that fails leaves `from` as it was.
+///
+/// # Errors
+///
+/// What Windows says, as for [`replace`], or a full disk at `to`.
+pub fn move_to(from: &Path, to: &Path) -> io::Result<()> {
+    let (from, to) = (wide(from), wide(to));
+    // SAFETY: as in `replace`.
+    unsafe {
+        MoveFileExW(
+            PCWSTR(from.as_ptr()),
+            PCWSTR(to.as_ptr()),
+            MOVEFILE_COPY_ALLOWED | MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
         )
     }
     .map_err(|error| os_error(&error))
@@ -62,5 +81,20 @@ mod tests {
         let error = replace(&dir.path().join("gone"), &to).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::NotFound);
         assert_eq!(fs::read(&to).unwrap(), b"old");
+    }
+
+    #[test]
+    fn a_move_replaces_what_is_there_and_takes_the_file_away() {
+        let (here, there) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (from, to) = (here.path().join("id.dmram"), there.path().join("id.dmram"));
+        fs::write(&from, b"image").unwrap();
+        fs::write(&to, b"older").unwrap();
+        move_to(&from, &to).unwrap();
+        assert_eq!(fs::read(&to).unwrap(), b"image");
+        assert!(!from.exists());
+        assert_eq!(
+            move_to(&from, &to).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
     }
 }
