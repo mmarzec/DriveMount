@@ -80,8 +80,9 @@ impl Hasher for IdHasher {
 ///   rewritten in place.
 /// - **Pages cut to fit:** a file takes the bytes written to it, in pages of up to 64 KiB; holes take
 ///   nothing.
-/// - **Snapshots:** [`snapshot`](Self::snapshot) copies the tree and pointers to the pages, not the
-///   data. A page shared with a snapshot is copied before it changes.
+/// - **Snapshots:** [`snapshot`](Self::snapshot) copies pointers to the nodes under the lock, one
+///   per 256, and reads the tree from them after it: writes wait microseconds, not the time the tree
+///   takes to read. Nodes and pages shared with a snapshot are copied before they change.
 /// - **A change counter:** [`changes`](Self::changes) goes up with every change, so a save can tell
 ///   whether there is anything new.
 /// - **Windows names:** [`find_name`](RemoteFs::find_name) finds a name ignoring case from an index
@@ -178,10 +179,11 @@ impl RamFs {
         self.state().changes
     }
 
-    /// The whole tree as it is now, taken under the lock. Open files are in it as they are; removed
-    /// files that are still open are not. It shares the file data with the file system, so it costs
-    /// a pointer per file rather than a copy of the data, and changes made afterwards do not reach
-    /// it.
+    /// The whole tree as it is now. Open files are in it as they are; removed files that are still
+    /// open are not. Under the lock it copies a pointer per 256 nodes, and it reads the tree from
+    /// them once the lock has gone (M5-07: microseconds for 100,000 entries, against 25 ms for
+    /// reading the tree under it). It shares the file data with the file system, so it costs a
+    /// pointer per file rather than a copy of the data, and changes made afterwards do not reach it.
     #[must_use]
     pub fn snapshot(&self) -> Snapshot {
         let started = Instant::now();
