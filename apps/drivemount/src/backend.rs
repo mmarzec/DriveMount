@@ -791,7 +791,7 @@ mod tests {
         let image = |problem| MountError::RamImage {
             letter,
             problem,
-            image: PathBuf::from(r"E:\images\id.dmram"),
+            image: Path::new(r"E:\images").join("id.dmram"),
         };
         let cases = [
             (

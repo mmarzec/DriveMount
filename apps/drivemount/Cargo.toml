@@ -23,6 +23,8 @@ drivemount-nfs = { workspace = true }
 drivemount-ram = { workspace = true }
 drivemount-sftp = { workspace = true }
 drivemount-vfs = { workspace = true }
+tracing = { workspace = true }
+uuid = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
 anyhow = { workspace = true }
@@ -34,10 +36,8 @@ slint = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true }
 toml = { workspace = true }
-tracing = { workspace = true }
 tracing-appender = { workspace = true }
 tracing-subscriber = { workspace = true }
-uuid = { workspace = true }
 
 # Link arguments reach this package's own binary and tests. See build.rs.
 [target.'cfg(windows)'.build-dependencies]
@@ -49,7 +49,6 @@ winresource = { workspace = true }
 drivemount-vfs = { workspace = true, features = ["testing"] }
 tempfile = { workspace = true }
 tokio = { workspace = true }
-uuid = { workspace = true }
 
 [target.'cfg(windows)'.dev-dependencies]
 hmac = { workspace = true }

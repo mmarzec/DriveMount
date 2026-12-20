@@ -47,6 +47,15 @@ struct Seen {
     runs: Vec<(u64, Vec<u8>)>,
 }
 
+/// `time` to the 100 ns an image keeps, as Windows' own clock already is; other systems' clocks
+/// tick in nanoseconds.
+fn windows_time(time: SystemTime) -> SystemTime {
+    match time.duration_since(UNIX_EPOCH) {
+        Ok(after) => UNIX_EPOCH + Duration::from_nanos((after.as_nanos() / 100 * 100) as u64),
+        Err(_) => time,
+    }
+}
+
 fn seen(snapshot: &Snapshot) -> Vec<Seen> {
     let mut paths: Vec<String> = Vec::new();
     let mut out: Vec<Seen> = snapshot
@@ -66,8 +75,8 @@ fn seen(snapshot: &Snapshot) -> Vec<Seen> {
                 kind: attr.kind,
                 size: attr.size,
                 perm: attr.perm,
-                mtime: attr.mtime,
-                atime: attr.atime,
+                mtime: attr.mtime.map(windows_time),
+                atime: attr.atime.map(windows_time),
                 runs: entry
                     .runs()
                     .filter(|(_, run)| run.iter().any(|&byte| byte != 0))
