@@ -3,6 +3,7 @@
 //! What the mount manager drives.
 
 use std::fmt;
+use std::time::SystemTime;
 
 use async_trait::async_trait;
 use tokio::sync::watch;
@@ -48,15 +49,23 @@ pub enum Health {
 }
 
 /// What a RAM disk says about itself (spec §5.4), for the questions of spec §7.4.4, the row and the
-/// connection page: from when its backend is made, while it loads, and while it is mounted. Saving
-/// progress and the time of the last save come with M5-08.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+/// connection page: from when its backend is made, while it loads, and while it is mounted.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct RamStatus {
     /// Whether anything is on the disk: a file or folder, even an empty one. Unmounting a disk in
     /// mode *None* that holds data asks first (FR-RAM-04).
     pub holds_data: bool,
     /// While its image loads, how far it has got, 0 to 100: the row's *Loading… 40%* (FR-RAM-07).
     pub loading: Option<u8>,
+    /// While its image is being saved, how far it has got, 0 to 100: the row's *Saving… 40%*
+    /// (FR-RAM-05).
+    pub saving: Option<u8>,
+    /// When the image on the disk was saved: the one loaded at mount, then each save. `None` when
+    /// it has none: *Last saved* reads "Never" (FR-RAM-05).
+    pub last_saved: Option<SystemTime>,
+    /// Why the last save failed, in Windows' words ("there is not enough space on the disk"), until
+    /// one works: E-RAM-SAVE on the row (FR-RAM-06).
+    pub save_failed: Option<String>,
 }
 
 /// A mount the manager can start and stop. There are two kinds: a WinFsp drive hosting a
@@ -68,15 +77,35 @@ pub trait MountBackend: Send + Sync + 'static {
 
     /// Flushes and removes the drive. A backend may refuse while files are open on it, with
     /// [`MountError::FilesOpen`] and the drive left as it was, for the user to be asked first
-    /// (FR-SMB-04); [`unmount_forced`](Self::unmount_forced) is what comes after a yes.
+    /// (FR-SMB-04); [`unmount_without_saving`](Self::unmount_without_saving) is what comes after a
+    /// yes. A RAM disk saves its image first if anything changed, and refuses with
+    /// [`MountError::SaveFailed`] if that fails, for the same (FR-RAM-06).
     async fn unmount(&self) -> Result<(), MountError>;
 
-    /// Removes the drive even with files open on it, which lose their handles: after the user said
-    /// yes to FR-SMB-04's question, and wherever there is nobody to ask (Quit, sign-out, deleting
-    /// the profile). Never [`MountError::FilesOpen`]. The default is [`unmount`](Self::unmount), for
-    /// a backend that never refuses.
+    /// Removes the drive even with files open on it, which lose their handles, and saves a RAM
+    /// disk's image whether or not the save works: wherever there is nobody to ask (Quit, sign-out,
+    /// a lost connection). Never [`MountError::FilesOpen`] or [`MountError::SaveFailed`]. The
+    /// default is [`unmount`](Self::unmount), for a backend that never refuses.
     async fn unmount_forced(&self) -> Result<(), MountError> {
         self.unmount().await
+    }
+
+    /// Removes the drive as [`unmount_forced`](Self::unmount_forced) does, but saves nothing: after
+    /// the user said yes to FR-SMB-04's question or to "Unmount anyway and lose the changes"
+    /// (FR-RAM-06), and when the profile is deleted, image and all. The default is
+    /// `unmount_forced`, for a backend that saves nothing.
+    async fn unmount_without_saving(&self) -> Result<(), MountError> {
+        self.unmount_forced().await
+    }
+
+    /// Saves a RAM disk's image now, whether or not anything changed, and gives the time it was
+    /// saved at: *Save now* (FR-RAM-05). The default is [`MountError::NotSupported`].
+    ///
+    /// # Errors
+    ///
+    /// [`MountError::SaveFailed`]: the previous image stays (FR-RAM-06).
+    async fn save_now(&self) -> Result<SystemTime, MountError> {
+        Err(MountError::NotSupported)
     }
 
     /// Connects again once [`health`](Self::health) has said the connection is lost, keeping the

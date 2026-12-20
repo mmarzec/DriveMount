@@ -105,9 +105,23 @@ export global Texts {
     public pure function ram-full-hint() -> string {
         return @tr("Edit the RAM disk and make it larger.");
     }
-    // A RAM disk's row while its image loads (FR-RAM-07).
+    // A RAM disk's row while its image loads (FR-RAM-07), and while it saves (FR-RAM-05).
     public pure function ram-loading(percent: int) -> string {
         return @tr("Loading… {}%", percent);
+    }
+    public pure function ram-saving(percent: int) -> string {
+        return @tr("Saving… {}%", percent);
+    }
+    // E-RAM-SAVE (FR-RAM-06). `reason` is Windows' text, as "there is not enough space on the
+    // disk"; `time` is when the image kept was saved, as "14:02".
+    public pure function ram-save-failed(letter: string, reason: string) -> string {
+        return @tr("{} could not be saved: {}.", letter, reason);
+    }
+    public pure function ram-save-kept(time: string, disk: string) -> string {
+        return @tr("The image from {} is kept. Free some space on {}, or choose another image folder.", time, disk);
+    }
+    public pure function ram-save-none-kept(disk: string) -> string {
+        return @tr("No earlier image is kept. Free some space on {}, or choose another image folder.", disk);
     }
     public pure function internal() -> string {
         return @tr("Unexpected error.");
@@ -433,6 +447,13 @@ export global Texts {
     }
     public pure function files-open-yes() -> string {
         return @tr("Unmount anyway");
+    }
+    // FR-RAM-06: an unmount whose save failed. Its yes is files-open-yes.
+    public pure function save-failed-question(letter: string, reason: string, since: string) -> string {
+        return @tr("{} could not be saved: {}. Unmount anyway and lose the changes since {}?", letter, reason, since);
+    }
+    public pure function save-failed-question-all(letter: string, reason: string) -> string {
+        return @tr("{} could not be saved: {}. Unmount anyway and lose all its changes?", letter, reason);
     }
 
     // The last run ended in a crash (FR-APP-07).

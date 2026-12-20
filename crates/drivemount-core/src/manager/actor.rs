@@ -5,7 +5,7 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use drivemount_vfs::{
     ConnectError, Health, HostKeyDecision, HostKeyRequest, KbdIntRequest, LoginAnswer,
@@ -51,6 +51,10 @@ pub(super) enum Message {
     /// Windows resumed or the network changed (FR-REC-03). Only *Mounted* and *Reconnecting* act
     /// on it.
     NetworkChanged,
+    /// *Save now* (FR-RAM-05): only a mounted RAM disk with an image does it.
+    SaveNow {
+        reply: oneshot::Sender<Result<SystemTime, MountError>>,
+    },
 }
 
 /// A mount that is up. Dropping it is what clears what the backend remembers (NFR-SEC-03) and frees
@@ -169,6 +173,10 @@ impl Actor {
                     Flow::Exit
                 }
                 Message::NetworkChanged => Flow::Continue,
+                Message::SaveNow { reply } => {
+                    answer(reply, Err(MountError::NotSupported));
+                    Flow::Continue
+                }
             };
             if flow == Flow::Exit {
                 return;
@@ -334,11 +342,25 @@ impl Actor {
                         continue;
                     }
                 };
-                if matches!(message, Some(Message::NetworkChanged)) {
-                    // A connection the change broke says so as health, which the next round sees.
-                    connected.backend.check_connection().await;
-                    continue;
-                }
+                let message = match message {
+                    Some(Message::NetworkChanged) => {
+                        // A connection the change broke says so as health, which the next round
+                        // sees.
+                        connected.backend.check_connection().await;
+                        continue;
+                    }
+                    // The state stays *Mounted*: a save is no transition (spec §5.5). Commands
+                    // wait meanwhile, as an unmount would for the save anyway.
+                    Some(Message::SaveNow { reply }) => {
+                        let saved = connected.backend.save_now().await;
+                        if let Err(error) = &saved {
+                            warn!(id = %self.id, %error, "Save now failed");
+                        }
+                        answer(reply, saved);
+                        continue;
+                    }
+                    message => message,
+                };
                 let Some(leaving) = self.while_in_use(message).await else {
                     continue;
                 };
@@ -346,16 +368,24 @@ impl Actor {
             };
 
             self.set(MountState::Unmounting, Some(detail));
-            let unmounted = if let Leaving::Unmount { force: false } = leaving {
-                connected.backend.unmount().await
-            } else {
-                // Nobody is there to ask about open files.
-                connected.backend.unmount_forced().await
+            let unmounted = match leaving {
+                Leaving::Unmount { force: false } => connected.backend.unmount().await,
+                // The user said yes to losing open files or unsaved changes, or the profile goes,
+                // image and all.
+                Leaving::Unmount { force: true } | Leaving::Delete(_) => {
+                    connected.backend.unmount_without_saving().await
+                }
+                // Nobody is there to ask.
+                Leaving::Shutdown(_) | Leaving::ManagerGone => {
+                    connected.backend.unmount_forced().await
+                }
             };
-            if let Err(MountError::FilesOpen(letter)) = unmounted {
-                // The drive is as it was, for the user to be asked (FR-SMB-04). One whose
-                // connection is lost goes back to *Reconnecting* in the next round.
-                info!(id = %self.id, %letter, "not unmounted: files are open");
+            if let Err(refused @ (MountError::FilesOpen(_) | MountError::SaveFailed { .. })) =
+                &unmounted
+            {
+                // The drive is as it was, for the user to be asked (FR-SMB-04, FR-RAM-06). One
+                // whose connection is lost goes back to *Reconnecting* in the next round.
+                info!(id = %self.id, %refused, "not unmounted");
                 if *health.borrow() == Health::Ok {
                     self.set(MountState::Mounted, Some(detail));
                 }
@@ -526,6 +556,11 @@ impl Actor {
             Message::Shutdown { reply } => Some(Leaving::Shutdown(reply)),
             // Nothing is up to check while connecting, and a connection being made is new anyway.
             Message::NetworkChanged => None,
+            // Not mounted yet, or a drive whose connection is lost, which RAM disks never are.
+            Message::SaveNow { reply } => {
+                answer(reply, Err(MountError::NotSupported));
+                None
+            }
         }
     }
 

@@ -234,6 +234,20 @@ pub enum MountError {
     /// [forced unmount](crate::MountBackend::unmount_forced) (FR-SMB-04). The drive is as it was.
     #[error("files are open on drive {0}")]
     FilesOpen(DriveLetter),
+    /// E-RAM-SAVE: a RAM disk's image could not be saved, so the previous one stays, and the drive
+    /// stays mounted (FR-RAM-06). From an unmount it is the cue to ask the user, as
+    /// [`FilesOpen`](Self::FilesOpen) is.
+    #[error("{letter} could not be saved: {reason}")]
+    SaveFailed {
+        /// The disk's letter.
+        letter: DriveLetter,
+        /// Windows' words for it, as "there is not enough space on the disk".
+        reason: String,
+    },
+    /// What was asked does not apply to this drive, as *Save now* on a drive that is not a RAM
+    /// disk keeping an image, or not mounted. E-INTERNAL.
+    #[error("this drive cannot do that")]
+    NotSupported,
     /// E-INTERNAL, with details for the log.
     #[error("{0}")]
     Other(String),

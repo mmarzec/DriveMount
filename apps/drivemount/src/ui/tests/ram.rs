@@ -7,9 +7,7 @@ use std::path::PathBuf;
 
 use drivemount_core::config::{Config, Settings};
 use drivemount_core::manager::MountState;
-use drivemount_core::profile::{
-    DriveChoice, Persistence, Profile, Protocol, RamProfile, SAVES_RAM_IMAGES,
-};
+use drivemount_core::profile::{DriveChoice, Persistence, Profile, Protocol, RamProfile};
 use drivemount_vfs::{MountError, RamImageProblem};
 use drivemount_win::tray::TrayEvent;
 use slint::ComponentHandle;
@@ -97,7 +95,7 @@ fn what_a_disk_held_is_forgotten_when_it_is_unmounted() {
 /// Spec §7.4.4 promises no question for a mode 2 disk, which keeps its image. Until this DriveMount
 /// saves images (M5-07, M5-08), it loses its contents as a mode *None* one does, and says so.
 #[test]
-fn a_mode_2_disk_asks_only_while_images_are_not_saved() {
+fn a_mode_2_disk_unmounts_without_asking_as_it_is_saved() {
     let mut disk = ram_disk("Kept");
     let Protocol::Ram(ram) = &mut disk.protocol else {
         unreachable!()
@@ -110,15 +108,8 @@ fn a_mode_2_disk_asks_only_while_images_are_not_saved() {
     mounted(&fixture, id, 'R', true);
 
     fixture.press("Unmount Kept");
-    if SAVES_RAM_IMAGES {
-        assert_eq!(fixture.take_sent(), [UiCommand::Unmount(id)]);
-    } else {
-        assert!(fixture.take_sent().is_empty());
-        assert_eq!(
-            question(&fixture),
-            "The contents of R: will be lost. Unmount anyway?"
-        );
-    }
+    assert_eq!(fixture.take_sent(), [UiCommand::Unmount(id)]);
+    assert_eq!(question(&fixture), "");
 }
 
 #[test]
@@ -312,8 +303,7 @@ fn a_ram_disks_page_shows_its_size_mode_and_folder() {
     );
     let view = fixture.ui.window().get_page_view();
     assert_eq!(view.ram_used, "1.2 GB of 4 GB");
-    // Until this DriveMount saves images (M5-08), there is nothing to save now.
-    assert_eq!(view.can_save_now, SAVES_RAM_IMAGES);
+    assert!(view.can_save_now);
 }
 
 /// FR-RAM-03: a disk that keeps nothing has no *Last saved*; one that saves on unmount says so.

@@ -7,6 +7,7 @@ mod dialog;
 mod external;
 mod lifecycle;
 mod ram;
+mod ram_saves;
 mod toasts;
 mod tray;
 

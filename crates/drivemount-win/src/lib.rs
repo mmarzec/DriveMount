@@ -10,6 +10,7 @@
 #![allow(unsafe_code)]
 #![deny(missing_docs)]
 
+pub mod clock;
 pub mod credentials;
 pub mod drives;
 pub mod events;

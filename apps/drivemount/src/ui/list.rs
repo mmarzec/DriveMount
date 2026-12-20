@@ -5,6 +5,8 @@
 //! be tested without a window.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::path::{Component, Path};
+use std::time::SystemTime;
 
 use drivemount_core::config::{Config, Settings, UnreadableProfile};
 use drivemount_core::manager::{MountDetail, MountEvent, MountState};
@@ -178,6 +180,17 @@ pub(super) enum Line {
     NeedsCorrecting,
     /// Why it is in *Error*.
     Failed(MountError),
+    /// E-RAM-SAVE: a mounted RAM disk's last save failed, and the drive stays up (FR-RAM-06).
+    SaveFailed {
+        /// Its letter.
+        letter: DriveLetter,
+        /// Windows' words for why.
+        reason: String,
+        /// When the image kept was saved, if there is one.
+        kept: Option<SystemTime>,
+        /// The disk its image folder is on, as `D:` or `\\nas\share`.
+        disk: String,
+    },
 }
 
 /// A profile's row.
@@ -218,6 +231,10 @@ pub(super) struct ProfileItem {
     pub loading: Option<u8>,
     /// Whether *Mount empty* is offered: its image could not be used (FR-RAM-07, OD-12).
     pub can_mount_empty: bool,
+    /// While a mounted RAM disk's image is being saved, how far it has got, 0 to 100 (FR-RAM-05).
+    pub saving: Option<u8>,
+    /// Whether a mounted RAM disk's last save failed: the *Error* icon, on a drive that is up.
+    pub save_failed: bool,
 }
 
 /// What a list item is.
@@ -290,6 +307,19 @@ pub(super) struct ListState {
     holding_data: HashSet<Uuid>,
     /// The RAM disks loading their images, and how far they have got (FR-RAM-07).
     loading: HashMap<Uuid, u8>,
+    /// How the RAM disks that keep an image have saved (FR-RAM-05, FR-RAM-06).
+    saves: HashMap<Uuid, RamSaves>,
+}
+
+/// How a RAM disk has saved, as the engine follows it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct RamSaves {
+    /// While it saves, how far it has got. Only while mounted.
+    pub saving: Option<u8>,
+    /// When its image was saved, also once it is unmounted. `None`: never, or not known.
+    pub last_saved: Option<SystemTime>,
+    /// Why its last save failed. Only while mounted.
+    pub failed: Option<String>,
 }
 
 impl ListState {
@@ -419,7 +449,61 @@ impl ListState {
         if !connecting {
             self.loading.remove(&event.id);
         }
+        if live.is_none()
+            && let Some(saves) = self.saves.get_mut(&event.id)
+        {
+            saves.saving = None;
+            saves.failed = None;
+        }
         notice
+    }
+
+    /// How a RAM disk's saves go, as the engine follows them. Gives whether a failure starts here,
+    /// which is worth a toast (FR-NOT-01): a failure repeated, as by the timer, is not.
+    pub(super) fn set_saves(&mut self, id: Uuid, saves: RamSaves) -> bool {
+        let live = self
+            .status
+            .get(&id)
+            .is_some_and(|(state, detail)| live_letter(state, *detail).is_some());
+        let saves = if live {
+            saves
+        } else {
+            RamSaves {
+                last_saved: saves.last_saved,
+                ..RamSaves::default()
+            }
+        };
+        let had_failed = self.saves.get(&id).is_some_and(|old| old.failed.is_some());
+        let fails = saves.failed.is_some();
+        self.saves.insert(id, saves);
+        fails && !had_failed
+    }
+
+    /// When a RAM disk's image was last saved, if known.
+    pub(super) fn last_saved(&self, id: Uuid) -> Option<SystemTime> {
+        self.saves.get(&id).and_then(|saves| saves.last_saved)
+    }
+
+    /// Whether a mounted RAM disk is saving now.
+    pub(super) fn is_saving(&self, id: Uuid) -> bool {
+        self.saves
+            .get(&id)
+            .is_some_and(|saves| saves.saving.is_some())
+    }
+
+    /// E-RAM-SAVE for a mounted RAM disk whose last save failed: its line.
+    pub(super) fn save_failure(&self, id: Uuid) -> Option<Line> {
+        let saves = self.saves.get(&id)?;
+        let reason = saves.failed.clone()?;
+        let (state, detail) = self.status.get(&id)?;
+        let letter = live_letter(state, *detail)?;
+        let disk = self.profile(id).map(image_disk).unwrap_or_default();
+        Some(Line::SaveFailed {
+            letter,
+            reason,
+            kept: saves.last_saved,
+            disk,
+        })
     }
 
     /// Whether a mounted RAM disk holds data, as the engine follows it.
@@ -691,8 +775,10 @@ impl ListState {
             DriveChoice::Auto => None,
             DriveChoice::Letter(letter) => Some(letter),
         };
+        let save_failure = self.save_failure(profile.id);
         let line = match (&state, detail) {
             (MountState::Error(error), _) => Line::Failed(error.clone()),
+            _ if save_failure.is_some() => save_failure.clone().unwrap_or(Line::None),
             (
                 MountState::Mounted | MountState::Reconnecting | MountState::Unmounting,
                 Some(MountDetail {
@@ -708,9 +794,15 @@ impl ListState {
             MountState::Disconnected => (Primary::Mount, can_start),
             MountState::Error(_) => (Primary::Retry, can_start),
             MountState::Connecting => (Primary::Cancel, true),
-            MountState::Mounted | MountState::Reconnecting => (Primary::Unmount, true),
+            // Not while it saves (spec §7.1).
+            MountState::Mounted | MountState::Reconnecting => {
+                (Primary::Unmount, !self.is_saving(profile.id))
+            }
             MountState::Unmounting => (Primary::Unmount, false),
         };
+        let saving = live_letter
+            .and_then(|_| self.saves.get(&profile.id))
+            .and_then(|saves| saves.saving);
         ProfileItem {
             id: profile.id,
             name: profile.name.clone(),
@@ -741,6 +833,8 @@ impl ListState {
                 &state,
                 MountState::Error(MountError::RamImage { problem, .. }) if problem.can_mount_empty()
             ) && can_start,
+            saving,
+            save_failed: save_failure.is_some(),
             state,
             line,
             primary,
@@ -813,6 +907,25 @@ impl ListState {
 
 /// No letter last, then the letter, then a profile before an external drive, then the name.
 type SortKey = (bool, Option<DriveLetter>, bool, String, String);
+
+/// The disk a RAM disk's image folder is on, for E-RAM-SAVE's "Free some space on D:": the drive or
+/// share at the start of its path, or the whole folder when it has none.
+fn image_disk(profile: &Profile) -> String {
+    let Protocol::Ram(ram) = &profile.protocol else {
+        return String::new();
+    };
+    let Some(folder) = ram.image_dir_or_default(profile.id) else {
+        return String::new();
+    };
+    disk_of(&folder)
+}
+
+fn disk_of(folder: &Path) -> String {
+    match folder.components().next() {
+        Some(Component::Prefix(prefix)) => prefix.as_os_str().to_string_lossy().into_owned(),
+        _ => folder.display().to_string(),
+    }
+}
 
 fn live_letter(state: &MountState, detail: Option<MountDetail>) -> Option<DriveLetter> {
     match state {

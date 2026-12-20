@@ -36,6 +36,7 @@ mod files;
 mod fs;
 mod image;
 mod pages;
+mod saver;
 mod snapshot;
 
 pub use connector::RamConnector;
@@ -46,4 +47,5 @@ pub use image::{
     read_image_info, write_image,
 };
 pub use pages::PAGE_SIZE;
+pub use saver::{Saver, Saving, Timer, save_reason};
 pub use snapshot::{Snapshot, SnapshotEntry};

@@ -9,7 +9,7 @@ use drivemount_win::toast::Toast;
 use uuid::Uuid;
 
 use super::Texts;
-use super::errors::shown_error;
+use super::errors::{ShownError, shown_error};
 
 /// What a click on a toast passes back, before the profile's id.
 const LAUNCH_PREFIX: &str = "profile=";
@@ -27,6 +27,9 @@ pub(super) enum Notice {
         /// Where it wanted to be.
         wanted: DriveLetter,
     },
+    /// A mounted RAM disk's save failed, and it stays up (FR-RAM-06): E-RAM-SAVE, worked out where
+    /// the time and the disk are known.
+    SaveFailed(ShownError),
 }
 
 /// What `event` means to the user, given what the profile was before. The same error or letter said
@@ -69,6 +72,7 @@ pub(super) fn toast(
             let shown = shown_error(texts, error);
             vec![shown.text.into(), shown.hint.into()]
         }
+        Notice::SaveFailed(shown) => vec![shown.text.to_string(), shown.hint.to_string()],
         Notice::LetterMoved { letter, wanted } => vec![
             texts
                 .invoke_toast_letter_moved(letter.to_string().into(), wanted.to_string().into())

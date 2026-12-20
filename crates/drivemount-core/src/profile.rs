@@ -411,9 +411,9 @@ pub enum Persistence {
     },
 }
 
-/// Whether this DriveMount writes RAM disk images. Until M5-07 and M5-08 it does not, so a mode 2
-/// disk loses its contents at unmount as a mode *None* one does, and is warned about as one.
-pub const SAVES_RAM_IMAGES: bool = false;
+/// Whether this DriveMount writes RAM disk images: it does since M5-08. Before, a mode 2 disk lost
+/// its contents at unmount as a mode *None* one does, and was warned about as one.
+pub const SAVES_RAM_IMAGES: bool = true;
 
 impl Persistence {
     /// Whether unmounting a disk in this mode loses what it holds, which the questions of spec

@@ -55,6 +55,34 @@ struct Script {
     /// Whether a mount waits until this goes true, as a RAM disk loading its image.
     mounts_wait: AtomicBool,
     mount_may_finish: tokio::sync::Notify,
+    /// Whether a RAM disk's saves fail, as on a full disk (FR-RAM-06).
+    saves_fail: AtomicBool,
+    /// *Save now*s that reached a RAM disk.
+    saved_now: AtomicUsize,
+    /// Unmounts that saved nothing, after "Unmount anyway".
+    unsaved_unmounts: AtomicUsize,
+}
+
+impl Script {
+    /// What a RAM disk's saver says after a save.
+    fn saved(&self, worked: bool) {
+        self.ram.send_modify(|status| {
+            if worked {
+                status.last_saved = Some(std::time::SystemTime::now());
+                status.save_failed = None;
+            } else {
+                status.save_failed = Some("there is not enough space on the disk".to_owned());
+            }
+        });
+    }
+
+    fn save_failed(&self) -> MountError {
+        self.saved(false);
+        MountError::SaveFailed {
+            letter: DriveLetter::new('Z').unwrap(),
+            reason: "there is not enough space on the disk".to_owned(),
+        }
+    }
 }
 
 struct CountsDrop(Arc<Script>);
@@ -110,7 +138,27 @@ impl MountBackend for PretendDrive {
     }
 
     async fn unmount(&self) -> Result<(), MountError> {
+        if self.1.is_some() && self.2.saves_fail.load(Ordering::SeqCst) {
+            return Err(self.2.save_failed());
+        }
         Ok(())
+    }
+
+    async fn unmount_without_saving(&self) -> Result<(), MountError> {
+        self.2.unsaved_unmounts.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    async fn save_now(&self) -> Result<std::time::SystemTime, MountError> {
+        if self.1.is_none() {
+            return Err(MountError::NotSupported);
+        }
+        if self.2.saves_fail.load(Ordering::SeqCst) {
+            return Err(self.2.save_failed());
+        }
+        self.2.saved_now.fetch_add(1, Ordering::SeqCst);
+        self.2.saved(true);
+        Ok(std::time::SystemTime::now())
     }
 
     async fn reconnect(&self, _: &dyn Prompter) -> Result<(), MountError> {
@@ -763,6 +811,7 @@ fn what_a_ram_disk_holds_decides_whether_unmounting_it_asks() {
     fixture.script.ram.send_replace(RamStatus {
         holds_data: true,
         loading: None,
+        ..RamStatus::default()
     });
     // The engine's word arrives in its own time: pressing again until the question comes.
     fixture.until("the question", |f| {
@@ -779,6 +828,7 @@ fn what_a_ram_disk_holds_decides_whether_unmounting_it_asks() {
     fixture.script.ram.send_replace(RamStatus {
         holds_data: false,
         loading: None,
+        ..RamStatus::default()
     });
     fixture.until("unmounted without asking", |f| {
         if f.is_mounted(0) {
@@ -812,24 +862,26 @@ fn a_loading_ram_disk_shows_how_far_it_has_got() {
     fixture.script.ram.send_replace(RamStatus {
         holds_data: false,
         loading: Some(40),
+        ..RamStatus::default()
     });
     fixture.until("40%", |f| row(f).space_text == "Loading… 40%");
     assert!(row(&fixture).has_space);
     assert!((row(&fixture).space_used - 0.4).abs() < 1e-6);
 
-    // Loaded, holding files, then mounted: the bar is gone, and Unmount asks.
+    // Loaded, holding files, then mounted: the bar is gone, and Unmount asks nothing, as the
+    // disk is saved (FR-RAM-05).
     fixture.script.ram.send_replace(RamStatus {
         holds_data: true,
         loading: None,
+        ..RamStatus::default()
     });
     fixture.until("loaded", |f| row(f).space_text.is_empty());
     fixture.script.mount_may_finish.notify_one();
     fixture.until("mounted", |f| f.is_mounted(0));
     assert!(!row(&fixture).space_text.starts_with("Loading"));
-    fixture.until("the question", |f| {
-        f.ui.window().invoke_row_primary(0);
-        !f.ui.window().get_question().is_empty()
-    });
+    fixture.ui.window().invoke_row_primary(0);
+    fixture.until("unmounted", |f| !f.is_mounted(0));
+    assert!(fixture.ui.window().get_question().is_empty());
 }
 
 /// OD-12: *Mount empty* sets the image aside as `<id>.dmram.bad`, replacing an older one, and
@@ -854,4 +906,76 @@ fn mount_empty_sets_the_image_aside_and_mounts() {
     fixture.until("mounted", |f| f.is_mounted(0));
     assert!(!image.exists());
     assert_eq!(std::fs::read(&bad).unwrap(), b"damaged");
+}
+
+fn kept_disk() -> Profile {
+    let mut saved = Profile::new("Scratch", Protocol::Ram(RamProfile::new(64)));
+    let Protocol::Ram(ram) = &mut saved.protocol else {
+        unreachable!();
+    };
+    ram.persistence = Persistence::Snapshot { every_mins: None };
+    saved
+}
+
+/// FR-RAM-05, FR-RAM-06: *Save now* reaches the drive through the manager, and a failed save
+/// reaches the row as E-RAM-SAVE on a drive that stays up; the next save that works clears it.
+#[test]
+fn save_now_reaches_the_drive_and_a_failure_reaches_the_row() {
+    let saved = kept_disk();
+    let id = saved.id;
+    let fixture = fixture(vec![saved]);
+    let row = |f: &Fixture| f.ui.window().get_entries().row_data(0).unwrap();
+    fixture.send(UiCommand::Mount(id));
+    fixture.until("mounted", |f| f.is_mounted(0));
+
+    fixture.send(UiCommand::SaveNow(id));
+    fixture.until("saved", |f| f.script.saved_now.load(Ordering::SeqCst) == 1);
+
+    fixture.script.saves_fail.store(true, Ordering::SeqCst);
+    fixture.send(UiCommand::SaveNow(id));
+    fixture.until("the row has the error", |f| row(f).line_is_problem);
+    assert!(fixture.is_mounted(0), "the drive stays up");
+    assert!(
+        row(&fixture)
+            .line
+            .starts_with("Z: could not be saved: there is not enough space on the disk."),
+        "{}",
+        row(&fixture).line
+    );
+
+    fixture.script.saves_fail.store(false, Ordering::SeqCst);
+    fixture.send(UiCommand::SaveNow(id));
+    fixture.until("cleared", |f| row(f).line.is_empty());
+}
+
+/// FR-RAM-06 from the drive to the question and back: an unmount whose save failed keeps the
+/// drive and asks, and "Unmount anyway" unmounts it without saving.
+#[test]
+fn an_unmount_whose_save_failed_asks_and_then_saves_nothing() {
+    let saved = kept_disk();
+    let id = saved.id;
+    let fixture = fixture(vec![saved]);
+    let question = |f: &Fixture| f.ui.window().get_question().to_string();
+    fixture.send(UiCommand::Mount(id));
+    fixture.until("mounted", |f| f.is_mounted(0));
+    fixture.script.saves_fail.store(true, Ordering::SeqCst);
+
+    fixture.ui.window().invoke_row_primary(0);
+    fixture.until("the question", |f| !question(f).is_empty());
+    assert!(
+        question(&fixture).starts_with(
+            "Z: could not be saved: there is not enough space on the disk. Unmount anyway and lose all its changes?"
+        ),
+        "{}",
+        question(&fixture)
+    );
+    assert!(fixture.is_mounted(0));
+
+    fixture.ui.window().invoke_question_answered(true);
+    fixture.until("unmounted", |f| !f.is_mounted(0));
+    assert_eq!(fixture.script.unsaved_unmounts.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        fixture.manager.status(id).map(|event| event.state),
+        Some(MountState::Disconnected)
+    );
 }

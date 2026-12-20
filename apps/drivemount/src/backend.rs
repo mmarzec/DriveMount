@@ -168,18 +168,20 @@ mod windows {
     use std::io;
     use std::ops::ControlFlow;
     use std::path::PathBuf;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex, OnceLock, PoisonError};
     use std::thread;
-    use std::time::{Duration, Instant};
+    use std::time::{Duration, Instant, SystemTime};
 
     use drivemount_core::config::Settings;
     use drivemount_core::manager::{BackendFactory, DriveLetters, RamDisks};
     use drivemount_core::profile::{
-        Profile, Protocol, RamProfile, SmbAuth as SavedSmbAuth, SmbProfile,
+        Persistence, Profile, Protocol, RamProfile, SmbAuth as SavedSmbAuth, SmbProfile,
     };
     use drivemount_nfs::{NfsConnector, NfsOptions};
-    use drivemount_ram::{ImageFiles, Loaded, RamConnector, RamFs};
+    use drivemount_ram::{
+        ImageFiles, Loaded, RamConnector, RamFs, Saver, Saving, Timer, save_reason,
+    };
     use drivemount_sftp::connector::SftpConnector;
     use drivemount_smb::{SmbAuth, SmbBackend, SmbTarget};
     use drivemount_vfs::{
@@ -376,12 +378,21 @@ mod windows {
                     }
                     let connector = RamConnector::new(ram_capacity(ram.size_mib));
                     let config = ram_volume_config(profile, ram, settings);
+                    let every = match ram.persistence {
+                        Persistence::Snapshot {
+                            every_mins: Some(mins),
+                        } => Some(Duration::from_secs(u64::from(mins) * 60)),
+                        _ => None,
+                    };
                     return Ok(Box::new(RamDrive {
                         drive: WinFspBackend::new(connector.clone(), config),
                         connector,
                         image,
                         status: watch::Sender::new(RamStatus::default()),
-                        generation: AtomicU64::new(0),
+                        saver: OnceLock::new(),
+                        every,
+                        timer: Mutex::new(None),
+                        letter: Mutex::new(None),
                     }));
                 }
             };
@@ -477,8 +488,15 @@ mod windows {
         /// Where its image is: `Some` for a disk that has one (mode 2).
         image: Option<ImageFiles>,
         status: watch::Sender<RamStatus>,
-        /// The generation of the image it loaded, 0 for none: M5-08's saves follow on from it.
-        generation: AtomicU64,
+        /// What saves the image, once it is loaded: `Some` from the first mount of a disk that
+        /// has one.
+        saver: OnceLock<Arc<Saver>>,
+        /// How often the timer saves, if it is on (FR-RAM-03).
+        every: Option<Duration>,
+        /// The timer, while the drive is up.
+        timer: Mutex<Option<Timer>>,
+        /// The drive's letter while it is up, for E-RAM-SAVE.
+        letter: Mutex<Option<DriveLetter>>,
     }
 
     impl RamDrive {
@@ -552,33 +570,119 @@ mod windows {
         });
     }
 
+    impl RamDrive {
+        fn start_timer(&self) {
+            if let (Some(saver), Some(every)) = (self.saver.get(), self.every) {
+                let timer = Saver::every(Arc::clone(saver), every);
+                *self.timer.lock().unwrap_or_else(PoisonError::into_inner) = Some(timer);
+            }
+        }
+
+        /// Stops the timer; a save it has under way runs to its end, and the next waits for it.
+        fn stop_timer(&self) {
+            self.timer
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
+        }
+
+        fn save_failed(&self, error: &io::Error) -> MountError {
+            let letter = *self.letter.lock().unwrap_or_else(PoisonError::into_inner);
+            match letter {
+                Some(letter) => MountError::SaveFailed {
+                    letter,
+                    reason: save_reason(error),
+                },
+                None => MountError::Other(format!("saving the image: {error}")),
+            }
+        }
+
+        /// Stops the drive, then saves what changed while the last save was writing: the drive
+        /// was up until then. If that fails, the image of the save before stays (FR-RAM-06).
+        async fn stop_and_save_the_rest(&self) -> Result<(), MountError> {
+            let stopped = self.drive.unmount().await;
+            if stopped.is_ok()
+                && let Some(saver) = self.saver.get()
+                && let Err(error) = saver.save(Saving::IfChanged).await
+            {
+                tracing::warn!(%error, "what changed during the last save could not be saved");
+            }
+            stopped
+        }
+    }
+
     #[async_trait]
     impl MountBackend for RamDrive {
         /// Loads the image first, if the disk has one, and only then starts the drive, so that it
-        /// appears whole. A second call, after the letter was taken, loads nothing again.
+        /// appears whole. A second call, after the letter was taken, loads nothing again. The
+        /// timer starts once the drive is up.
         async fn mount(
             &self,
             letter: DriveLetter,
             prompter: &dyn Prompter,
         ) -> Result<(), MountError> {
             if !self.connector.has_fs() {
-                let fs = match self.load(letter).await? {
-                    Some(loaded) => {
-                        self.generation
-                            .store(loaded.header.generation, Ordering::Relaxed);
-                        Arc::new(loaded.fs)
-                    }
-                    None => Arc::new(RamFs::new(self.connector.capacity())),
+                let (fs, header) = match self.load(letter).await? {
+                    Some(loaded) => (Arc::new(loaded.fs), Some(loaded.header)),
+                    None => (Arc::new(RamFs::new(self.connector.capacity())), None),
                 };
                 follow(&fs, self.status.clone());
+                if let Some(files) = &self.image {
+                    let saver = Saver::new(
+                        files.clone(),
+                        Arc::clone(&fs),
+                        self.status.clone(),
+                        header.as_ref(),
+                    );
+                    let _ = self.saver.set(Arc::new(saver));
+                }
                 // Nothing else installs one, and nothing connects before the drive starts.
                 let _ = self.connector.install(fs);
             }
-            self.drive.mount(letter, prompter).await
+            self.drive.mount(letter, prompter).await?;
+            *self.letter.lock().unwrap_or_else(PoisonError::into_inner) = Some(letter);
+            self.start_timer();
+            Ok(())
         }
 
+        /// Saves the image first if anything changed (FR-RAM-05). If that fails the drive stays
+        /// up, with its timer, for the user to be asked (FR-RAM-06).
         async fn unmount(&self) -> Result<(), MountError> {
+            self.stop_timer();
+            if let Some(saver) = self.saver.get()
+                && let Err(error) = saver.save(Saving::IfChanged).await
+            {
+                self.start_timer();
+                return Err(self.save_failed(&error));
+            }
+            self.stop_and_save_the_rest().await
+        }
+
+        /// Quit, sign-out and shutdown: the save runs to its end, however long it takes (OD-9),
+        /// and a failure is only logged: the previous image stays (FR-RAM-06).
+        async fn unmount_forced(&self) -> Result<(), MountError> {
+            self.stop_timer();
+            if let Some(saver) = self.saver.get()
+                && let Err(error) = saver.save(Saving::IfChanged).await
+            {
+                tracing::warn!(%error, "the RAM disk's image could not be saved, so the previous one stays");
+                return self.drive.unmount().await;
+            }
+            self.stop_and_save_the_rest().await
+        }
+
+        async fn unmount_without_saving(&self) -> Result<(), MountError> {
+            self.stop_timer();
             self.drive.unmount().await
+        }
+
+        async fn save_now(&self) -> Result<SystemTime, MountError> {
+            let saver = self.saver.get().ok_or(MountError::NotSupported)?;
+            match saver.save(Saving::Always).await {
+                Ok(Some(saved_at)) => Ok(saved_at),
+                Ok(None) => Err(MountError::Other("Save now saved nothing".to_owned())),
+                Err(error) => Err(self.save_failed(&error)),
+            }
         }
 
         /// Never asked for, as the health never says `Lost`.

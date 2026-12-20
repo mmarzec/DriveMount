@@ -522,10 +522,18 @@ fn run_logged(
     Ok(())
 }
 
+/// Unmounts everything, giving up on a drive after [`UNMOUNTING_AT_QUIT`], except for a RAM
+/// disk's save, which runs to its end (FR-APP-04).
 fn stop(runtime: &Runtime, manager: &MountManager) {
-    let stopped = runtime
-        .block_on(async { tokio::time::timeout(UNMOUNTING_AT_QUIT, manager.shutdown()).await });
-    if stopped.is_err() {
+    let all_gone = runtime.block_on(async {
+        let saving: Vec<Uuid> = system::saving_disks(manager)
+            .await
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        manager.shutdown_within(UNMOUNTING_AT_QUIT, &saving).await
+    });
+    if !all_gone {
         tracing::warn!("a drive was still unmounting at the time limit");
     }
 }

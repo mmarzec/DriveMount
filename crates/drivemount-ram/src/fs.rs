@@ -149,6 +149,7 @@ impl RamFs {
             status: watch::Sender::new(RamStatus {
                 holds_data,
                 loading: None,
+                ..RamStatus::default()
             }),
             holds_data: AtomicBool::new(holds_data),
         }
@@ -242,6 +243,7 @@ impl Drop for Changing<'_> {
             self.fs.status.send_replace(RamStatus {
                 holds_data,
                 loading: None,
+                ..RamStatus::default()
             });
         }
     }

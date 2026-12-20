@@ -21,6 +21,8 @@ use windows::Win32::NetworkManagement::IpHelper::{
 };
 use windows::Win32::Networking::WinSock::AF_UNSPEC;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+#[cfg(test)]
+use windows::Win32::System::Shutdown::ShutdownBlockReasonQuery;
 use windows::Win32::System::Shutdown::{ShutdownBlockReasonCreate, ShutdownBlockReasonDestroy};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, ENDSESSION_CLOSEAPP,
@@ -65,15 +67,55 @@ impl SessionEnd {
     }
 }
 
+/// What Windows shows on its screen of programs holding up the session's end, while this one does
+/// (FR-APP-05, OD-9). It is the hidden window's, so it can only be used on that window's thread,
+/// inside [`Handlers::on_session_end`].
+pub struct BlockReason {
+    window: HWND,
+}
+
+impl BlockReason {
+    /// Replaces the reason, as "Saving RAM disk R:". It stays until the handler returns.
+    pub fn set(&self, reason: &str) {
+        let wide: Vec<u16> = reason.encode_utf16().chain(Some(0)).collect();
+        // SAFETY: the window is this thread's own (the handler runs on it), and the text is copied.
+        unsafe {
+            let _ = ShutdownBlockReasonCreate(self.window, PCWSTR(wide.as_ptr()));
+        }
+    }
+
+    /// The reason Windows has now, for tests.
+    #[cfg(test)]
+    fn query(&self) -> Option<String> {
+        let mut buffer = [0u16; 256];
+        let mut length = buffer.len() as u32;
+        // SAFETY: the buffer and its length go together.
+        unsafe {
+            ShutdownBlockReasonQuery(
+                self.window,
+                Some(windows::core::PWSTR(buffer.as_mut_ptr())),
+                &raw mut length,
+            )
+            .ok()?;
+        }
+        let text = &buffer[..buffer.iter().position(|&c| c == 0).unwrap_or(buffer.len())];
+        Some(String::from_utf16_lossy(text))
+    }
+}
+
+/// What is called at the session's end, with a way to say why it waits.
+pub type SessionEndHandler = dyn Fn(SessionEnd, &BlockReason) + Send + Sync;
+
 /// What to do about each.
 pub struct Handlers {
     /// Called on the window's thread for power events, and on a pool thread for network ones. It must
     /// not block.
     pub on_event: Box<dyn Fn(SystemEvent) + Send + Sync>,
     /// Called on the window's thread once the session is ending for sure (`WM_ENDSESSION`). It may
-    /// block until everything is done: Windows waits for it, for about 5 s, and may end the process
-    /// as soon as it returns.
-    pub on_session_end: Box<dyn Fn(SessionEnd) + Send + Sync>,
+    /// block until everything is done: Windows waits for it, showing the reason, which starts as
+    /// "Disconnecting network drives", and may end the process as soon as it returns. After about
+    /// 5 s Windows lists it among the programs holding the session up, where the user can end it.
+    pub on_session_end: Box<SessionEndHandler>,
 }
 
 /// Following the system's events, until dropped.
@@ -309,7 +351,7 @@ unsafe extern "system" fn window_procedure(
         }
         Meaning::SessionEnds(how) => {
             if let Some(handlers) = handlers() {
-                (handlers.on_session_end)(how);
+                (handlers.on_session_end)(how, &BlockReason { window });
             }
             // SAFETY: as above.
             unsafe {
@@ -394,7 +436,7 @@ mod tests {
             on_event: Box::new(move |event| {
                 let _ = events.lock().unwrap().send(Heard::Event(event));
             }),
-            on_session_end: Box::new(move |how| {
+            on_session_end: Box::new(move |how, _| {
                 let _ = ends.lock().unwrap().send(Heard::SessionEnd(how));
             }),
         };
@@ -487,6 +529,28 @@ mod tests {
         assert!(
             heard.try_recv().is_err(),
             "a session that goes on is no end"
+        );
+    }
+
+    /// OD-9: what the handler sets is what Windows would show on its screen of programs holding
+    /// the session's end up, until the handler returns.
+    #[test]
+    fn the_session_end_can_say_why_it_waits() {
+        let (heard, hearing) = mpsc::channel();
+        let heard = Mutex::new(heard);
+        let handlers = Handlers {
+            on_event: Box::new(|_| {}),
+            on_session_end: Box::new(move |_, reason| {
+                reason.set("Saving RAM disk R:");
+                let _ = heard.lock().unwrap().send(reason.query());
+            }),
+        };
+        let events = SystemEvents::start(handlers).unwrap();
+        assert_eq!(send(&events, WM_QUERYENDSESSION, 0, 0), 1);
+        send(&events, WM_ENDSESSION, 1, 0);
+        assert_eq!(
+            hearing.recv_timeout(PATIENCE).unwrap().as_deref(),
+            Some("Saving RAM disk R:")
         );
     }
 

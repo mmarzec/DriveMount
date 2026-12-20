@@ -5,13 +5,15 @@
 
 use std::time::{Duration, Instant};
 
-use drivemount_core::manager::MountManager;
-use drivemount_win::events::{Handlers, SessionEnd, SystemEvent, SystemEvents};
+use drivemount_core::manager::{MountManager, MountState};
+use drivemount_core::profile::Protocol;
+use drivemount_vfs::DriveLetter;
+use drivemount_win::events::{BlockReason, Handlers, SessionEnd, SystemEvent, SystemEvents};
 use tokio::runtime::Handle;
 use tokio::sync::mpsc;
-use tokio::time::error::Elapsed;
 use tokio::time::timeout;
 use tracing::{debug, info, warn};
+use uuid::Uuid;
 
 /// How long the network has to be quiet before a burst of changes is over. One change brings
 /// several notifications, for each interface, address and IP version, over a second or two.
@@ -45,7 +47,9 @@ pub(super) fn start(runtime: &Handle, manager: &MountManager) -> Option<SystemEv
             // Only as the app ends.
             let _ = nudges.send(());
         }),
-        on_session_end: Box::new(move |how| end_session(&ending.0, &ending.1, how)),
+        on_session_end: Box::new(move |how, reason| {
+            end_session(&ending.0, &ending.1, how, reason);
+        }),
     };
     match SystemEvents::start(handlers) {
         Ok(events) => {
@@ -86,17 +90,56 @@ async fn settle(
     }
 }
 
-/// Blocks the window's thread, and with it the session's end, until the drives are gone or the time
-/// is up. Then the app quits, as Windows would end it anyway.
-fn end_session(runtime: &Handle, manager: &MountManager, how: SessionEnd) {
+/// The RAM disks that save at unmount, with their letters: those keeping an image that are up.
+/// Their saves are not cut short at the session's end or at Quit (OD-9, FR-APP-04).
+pub(super) async fn saving_disks(manager: &MountManager) -> Vec<(Uuid, DriveLetter)> {
+    let config = manager.config().await;
+    let keeping = config.profiles.iter().filter(
+        |profile| matches!(&profile.protocol, Protocol::Ram(ram) if ram.persistence.has_image()),
+    );
+    keeping
+        .filter_map(|profile| {
+            let event = manager.status(profile.id)?;
+            let up = matches!(
+                event.state,
+                MountState::Mounted | MountState::Unmounting | MountState::Reconnecting
+            );
+            Some((profile.id, event.detail.filter(|_| up)?.letter))
+        })
+        .collect()
+}
+
+/// What Windows shows while the session's end waits for these saves: "Saving RAM disk R:", or
+/// "Saving RAM disks R:, S: and T:".
+fn saving_reason(letters: &[DriveLetter]) -> String {
+    let names: Vec<String> = letters.iter().map(ToString::to_string).collect();
+    match names.as_slice() {
+        [] => String::new(),
+        [one] => format!("Saving RAM disk {one}"),
+        [rest @ .., last] => format!("Saving RAM disks {} and {last}", rest.join(", ")),
+    }
+}
+
+/// Blocks the window's thread, and with it the session's end, until the drives are gone or the
+/// time is up, which is later for a RAM disk's save: that runs to its end, and Windows shows why
+/// it waits (OD-9). Then the app quits, as Windows would end it anyway.
+fn end_session(runtime: &Handle, manager: &MountManager, how: SessionEnd, reason: &BlockReason) {
     info!(
         ?how,
         "the Windows session is ending, so unmounting everything"
     );
     let started = Instant::now();
-    match wait_up_to(runtime, SIGNING_OUT, manager.shutdown()) {
-        Ok(()) => info!(took = ?started.elapsed(), "unmounted everything for the session's end"),
-        Err(_) => warn!(limit = ?SIGNING_OUT, "a drive was still unmounting at the session's end"),
+    let saving = runtime.block_on(saving_disks(manager));
+    if !saving.is_empty() {
+        let letters: Vec<DriveLetter> = saving.iter().map(|(_, letter)| *letter).collect();
+        reason.set(&saving_reason(&letters));
+        info!(?letters, "saving RAM disks for as long as it takes");
+    }
+    let ids: Vec<Uuid> = saving.iter().map(|(id, _)| *id).collect();
+    if runtime.block_on(manager.shutdown_within(SIGNING_OUT, &ids)) {
+        info!(took = ?started.elapsed(), "unmounted everything for the session's end");
+    } else {
+        warn!(limit = ?SIGNING_OUT, took = ?started.elapsed(), "a drive was still unmounting at the session's end");
     }
     let quitting = slint::invoke_from_event_loop(|| {
         if let Err(error) = slint::quit_event_loop() {
@@ -106,16 +149,6 @@ fn end_session(runtime: &Handle, manager: &MountManager, how: SessionEnd) {
     if let Err(error) = quitting {
         debug!(%error, "the window has gone");
     }
-}
-
-/// Waits for `work` on a thread outside the runtime, such as the window's. The timer is made in the
-/// runtime, as made outside it, it panics for want of one.
-fn wait_up_to<T>(
-    runtime: &Handle,
-    limit: Duration,
-    work: impl Future<Output = T>,
-) -> Result<T, Elapsed> {
-    runtime.block_on(async { timeout(limit, work).await })
 }
 
 #[cfg(test)]
@@ -174,20 +207,12 @@ mod tests {
         settling.await.unwrap();
     }
 
-    /// The session's end comes on the window's thread, which is not in the runtime.
     #[test]
-    fn waiting_works_on_a_thread_outside_the_runtime() {
-        let runtime = tokio::runtime::Runtime::new().unwrap();
-        let handle = runtime.handle().clone();
-        let (done, timed_out) = std::thread::spawn(move || {
-            let done = wait_up_to(&handle, Duration::from_secs(5), async { 7 });
-            let timed_out = wait_up_to(&handle, QUIET, std::future::pending::<()>());
-            (done, timed_out)
-        })
-        .join()
-        .expect("no panic for want of a runtime");
-        assert_eq!(done.unwrap(), 7);
-        assert!(timed_out.is_err());
+    fn the_reason_names_the_disks_being_saved() {
+        let letters: Vec<DriveLetter> = "RST".chars().filter_map(DriveLetter::new).collect();
+        assert_eq!(saving_reason(&letters[..1]), "Saving RAM disk R:");
+        assert_eq!(saving_reason(&letters[..2]), "Saving RAM disks R: and S:");
+        assert_eq!(saving_reason(&letters), "Saving RAM disks R:, S: and T:");
     }
 
     #[tokio::test]

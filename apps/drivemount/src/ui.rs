@@ -26,15 +26,18 @@ use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use drivemount_core::config::{
     Config, ConfigStore, ReadOnlyReason, SettingProblem, Settings, Theme, UnreadableProfile,
 };
 use drivemount_core::manager::{MountEvent, MountState, ProfileChangeError};
-use drivemount_core::profile::{Persistence, Profile, Protocol, SAVES_RAM_IMAGES};
+use drivemount_core::profile::{Persistence, Profile, Protocol};
 use drivemount_smb::{DriveStatus, OtherDrive};
-use drivemount_vfs::{ConnectError, DriveLetter, HostKeyDecision, MountError, Secret, SecretSlot};
+use drivemount_vfs::{
+    ConnectError, DriveLetter, HostKeyDecision, MountError, RamStatus, Secret, SecretSlot,
+};
+use drivemount_win::clock;
 use drivemount_win::drives::Space;
 use drivemount_win::toast::{Toast, Toasts};
 use drivemount_win::tray::{Tray, TrayContent, TrayEvent};
@@ -46,10 +49,12 @@ use slint::{
 use uuid::Uuid;
 
 use self::dialog::{Dialog, Room};
-use self::errors::{read_only_text, setting_problems_text, shown_error_among};
+use self::errors::{
+    ShownError, read_only_text, setting_problems_text, shown_error_among, shown_save_error,
+};
 use self::list::{
     Body, DriveSpace, ExternalDrive, ExternalStatus, Item, Key, Line, ListState, Primary,
-    ProfileItem, SpaceLevel, size_text,
+    ProfileItem, RamSaves, SpaceLevel, size_text,
 };
 use self::notices::Notice;
 use self::page::{Details, Login, RamLines};
@@ -270,6 +275,8 @@ enum Asking {
     UnmountAll,
     /// Unmounting a drive with files open on it (FR-SMB-04).
     FilesOpen(Uuid),
+    /// Unmounting a RAM disk whose save failed (FR-RAM-06).
+    SaveFailed(Uuid),
     /// Saving a profile in place of a drive mapped outside DriveMount (FR-SMB-10); with files open
     /// on it, once that drive refused for them.
     TakeOver {
@@ -537,8 +544,19 @@ impl MainUi {
         let refused = before == MountState::Unmounting
             && matches!(event.state, MountState::Mounted | MountState::Reconnecting);
         if refused {
-            self.inner
-                .ask_files_open(event.id, event.detail.map(|detail| detail.letter));
+            let letter = event.detail.map(|detail| detail.letter);
+            // A RAM disk refuses only when its save failed, which the engine has told before this.
+            let ram = self
+                .inner
+                .list
+                .borrow()
+                .profile(event.id)
+                .map(|profile| matches!(profile.protocol, Protocol::Ram(_)));
+            if ram == Some(true) {
+                self.inner.ask_save_failed(event.id);
+            } else {
+                self.inner.ask_files_open(event.id, letter);
+            }
         }
     }
 
@@ -552,6 +570,60 @@ impl MainUi {
     /// (FR-RAM-04). The engine says so whenever that changes.
     pub fn set_ram_holds_data(&self, id: Uuid, holds_data: bool) {
         self.inner.list.borrow_mut().set_holds_data(id, holds_data);
+    }
+
+    /// What a RAM disk says about itself, as the engine follows it: what it holds, how far its
+    /// image has loaded or saved, when it was saved and why a save failed. A failure that starts
+    /// here is a toast (FR-NOT-01, FR-RAM-06).
+    pub fn set_ram_status(&self, id: Uuid, status: &RamStatus) {
+        self.set_ram_holds_data(id, status.holds_data);
+        let starts_failing = {
+            let mut list = self.inner.list.borrow_mut();
+            list.set_loading(id, status.loading);
+            list.set_saves(
+                id,
+                RamSaves {
+                    saving: status.saving,
+                    last_saved: status.last_saved,
+                    failed: status.save_failed.clone(),
+                },
+            )
+        };
+        self.inner.refresh();
+        if starts_failing {
+            let failure = self.inner.list.borrow().save_failure(id);
+            if let Some(Line::SaveFailed {
+                letter,
+                reason,
+                kept,
+                disk,
+            }) = failure
+                && let Some(window) = self.inner.window.upgrade()
+            {
+                let texts = window.global::<Texts>();
+                let kept = kept.map(time_text);
+                let shown = shown_save_error(&texts, letter, &reason, kept.as_deref(), &disk);
+                self.inner.notify(id, &Notice::SaveFailed(shown));
+            }
+        }
+    }
+
+    /// When a RAM disk's image was saved, read from the file while it is not mounted, so that its
+    /// page has *Last saved* from the start. `None` when it has none.
+    pub fn set_ram_last_saved(&self, id: Uuid, last_saved: Option<SystemTime>) {
+        let mut list = self.inner.list.borrow_mut();
+        if list.is_in_use(id) {
+            return;
+        }
+        list.set_saves(
+            id,
+            RamSaves {
+                last_saved,
+                ..RamSaves::default()
+            },
+        );
+        drop(list);
+        self.inner.refresh();
     }
 
     /// How far a connecting RAM disk's image has loaded, for its row's *Loading… 40%*; `None` once
@@ -1471,6 +1543,40 @@ impl Inner {
         self.bring_to_front();
     }
 
+    /// FR-RAM-06: the drive is still there, as its save failed, and the user is asked whether to
+    /// lose what changed since the image kept. As with open files, a question on screen stays.
+    fn ask_save_failed(&self, id: Uuid) {
+        let Some(window) = self.window.upgrade() else {
+            return;
+        };
+        if self.asking.borrow().is_some() {
+            return;
+        }
+        let Some(Line::SaveFailed {
+            letter,
+            reason,
+            kept,
+            ..
+        }) = self.list.borrow().save_failure(id)
+        else {
+            tracing::warn!(%id, "an unmount was refused, but no failed save is known");
+            return;
+        };
+        let texts = window.global::<Texts>();
+        let (letter, reason) = (
+            SharedString::from(letter.to_string()),
+            SharedString::from(reason),
+        );
+        let question = match kept {
+            Some(kept) => texts.invoke_save_failed_question(letter, reason, time_text(kept).into()),
+            None => texts.invoke_save_failed_question_all(letter, reason),
+        };
+        *self.asking.borrow_mut() = Some(Asking::SaveFailed(id));
+        window.set_question_yes(texts.invoke_files_open_yes());
+        window.set_question(question);
+        self.bring_to_front();
+    }
+
     fn answer(&self, yes: bool) {
         let asking = self.asking.borrow_mut().take();
         if let Some(window) = self.window.upgrade() {
@@ -1495,7 +1601,7 @@ impl Inner {
                 self.unmount_these(ids);
                 return;
             }
-            Some(Asking::FilesOpen(id)) => {
+            Some(Asking::FilesOpen(id) | Asking::SaveFailed(id)) => {
                 self.send(UiCommand::ForceUnmount(id));
                 return;
             }
@@ -1725,6 +1831,8 @@ fn list_entry(
                 status: match row.state {
                     MountState::Disconnected => RowStatus::Disconnected,
                     MountState::Connecting => RowStatus::Connecting,
+                    // It stays up, with its letter and Unmount (spec §7.1).
+                    MountState::Mounted if row.save_failed => RowStatus::Error,
                     MountState::Mounted => RowStatus::Mounted,
                     MountState::Reconnecting => RowStatus::Reconnecting,
                     MountState::Unmounting => RowStatus::Unmounting,
@@ -1741,18 +1849,20 @@ fn list_entry(
                 primary_enabled: row.primary_enabled,
                 // While its image loads, a RAM disk's bar and text say how far it has got, where
                 // a mounted drive's say how full it is (FR-RAM-07).
-                has_space: row.space.is_some() || row.loading.is_some(),
+                // And while it saves (FR-RAM-05).
+                has_space: row.space.is_some() || row.loading.is_some() || row.saving.is_some(),
                 #[expect(
                     clippy::cast_possible_truncation,
                     reason = "a share from 0 to 1, for a bar"
                 )]
-                space_used: match row.loading {
+                space_used: match row.loading.or(row.saving) {
                     Some(percent) => f32::from(percent) / 100.0,
                     None => row.space.map_or(0.0, |space| space.used() as f32),
                 },
-                space_text: match row.loading {
-                    Some(percent) => texts.invoke_ram_loading(i32::from(percent)),
-                    None => row.space.map_or_else(SharedString::new, |space| {
+                space_text: match (row.loading, row.saving) {
+                    (Some(percent), _) => texts.invoke_ram_loading(i32::from(percent)),
+                    (None, Some(percent)) => texts.invoke_ram_saving(i32::from(percent)),
+                    (None, None) => row.space.map_or_else(SharedString::new, |space| {
                         texts.invoke_space_free(
                             size_text(space.free).into(),
                             size_text(space.total).into(),
@@ -1764,7 +1874,7 @@ fn list_entry(
                     Some(SpaceLevel::Low) => BarLevel::Low,
                     Some(SpaceLevel::Critical) => BarLevel::Critical,
                 },
-                space_is_stale: row.space_is_stale && row.loading.is_none(),
+                space_is_stale: row.space_is_stale && row.loading.is_none() && row.saving.is_none(),
                 can_open: row.can_open,
                 can_edit: true,
                 can_delete: row.can_delete,
@@ -1845,6 +1955,12 @@ fn page_view(texts: &Texts<'_>, list: &ListState, item: &Item) -> PageView {
                     view.problem_is_error = true;
                     view.can_mount_empty = row.can_mount_empty;
                 }
+                Line::SaveFailed { .. } => {
+                    let shown = save_failure_shown(texts, &row.line);
+                    view.problem = shown.text;
+                    view.problem_hint = shown.hint;
+                    view.problem_is_error = true;
+                }
                 line => {
                     let (text, is_problem) = line_text(texts, line, &own);
                     view.problem = text;
@@ -1855,7 +1971,7 @@ fn page_view(texts: &Texts<'_>, list: &ListState, item: &Item) -> PageView {
                 let details = Details::of(profile);
                 view.smb = details.smb;
                 if let Some(ram) = &details.ram {
-                    ram_lines(texts, &mut view, ram, row);
+                    ram_lines(texts, &mut view, ram, row, list.last_saved(row.id));
                 }
                 if let Some(nfs) = &details.nfs {
                     let port_text = |port: Option<u16>| port.map(|port| port.to_string());
@@ -1913,7 +2029,13 @@ fn page_view(texts: &Texts<'_>, list: &ListState, item: &Item) -> PageView {
 
 /// A RAM disk's lines (spec §7.1.1). What it holds is what Windows says of its drive, as on its row:
 /// the size less what is free.
-fn ram_lines(texts: &Texts<'_>, view: &mut PageView, ram: &RamLines, row: &ProfileItem) {
+fn ram_lines(
+    texts: &Texts<'_>,
+    view: &mut PageView,
+    ram: &RamLines,
+    row: &ProfileItem,
+    last_saved: Option<SystemTime>,
+) {
     let mounted = row.state == MountState::Mounted;
     view.ram = true;
     view.ram_size = size_text(ram.size_bytes).into();
@@ -1936,16 +2058,16 @@ fn ram_lines(texts: &Texts<'_>, view: &mut PageView, ram: &RamLines, row: &Profi
         } => texts.invoke_persistence_every(i32::try_from(mins).unwrap_or(i32::MAX)),
         Persistence::Continuous { .. } => texts.invoke_persistence_continuous(),
     };
-    // Until M5-08 saves images, none has been made.
-    view.last_saved = if saves {
-        texts.invoke_never_saved()
-    } else {
-        SharedString::new()
+    view.last_saved = match (saves, last_saved) {
+        (false, _) => SharedString::new(),
+        (true, None) => texts.invoke_never_saved(),
+        (true, Some(at)) => time_text(at).into(),
     };
     view.image_folder = ram.image_folder.as_str().into();
     view.image_folder_is_default = ram.image_folder_is_default;
     view.network_drive = ram.network_drive;
-    view.can_save_now = SAVES_RAM_IMAGES && saves && mounted;
+    // Not while a save is under way: it would only wait for it.
+    view.can_save_now = saves && mounted && row.saving.is_none();
 }
 
 /// `\\nas\photos`, cut in the middle when it is long, as its end tells shares apart.
@@ -2007,6 +2129,38 @@ fn line_text(texts: &Texts<'_>, line: &Line, own: &[DriveLetter]) -> (SharedStri
         ),
         Line::NeedsCorrecting => (texts.invoke_needs_correcting(), true),
         Line::Failed(error) => (shown_error_among(texts, error, own).line(), true),
+        Line::SaveFailed { .. } => (save_failure_shown(texts, line).line(), true),
+    }
+}
+
+/// E-RAM-SAVE for a row's [`Line::SaveFailed`].
+fn save_failure_shown(texts: &Texts<'_>, line: &Line) -> ShownError {
+    let Line::SaveFailed {
+        letter,
+        reason,
+        kept,
+        disk,
+    } = line
+    else {
+        return ShownError::default();
+    };
+    let kept = kept.map(time_text);
+    shown_save_error(texts, *letter, reason, kept.as_deref(), disk)
+}
+
+/// A time as the user's clock shows it: "14:02" today, "2026-12-19 14:02" on another day.
+fn time_text(at: SystemTime) -> String {
+    let Some(shown) = clock::local(at) else {
+        return String::new();
+    };
+    let today = clock::local(SystemTime::now()).is_some_and(|now| now.same_day(&shown));
+    if today {
+        format!("{:02}:{:02}", shown.hour, shown.minute)
+    } else {
+        format!(
+            "{}-{:02}-{:02} {:02}:{:02}",
+            shown.year, shown.month, shown.day, shown.hour, shown.minute
+        )
     }
 }
 

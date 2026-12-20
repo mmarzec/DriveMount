@@ -25,7 +25,7 @@ mod letters;
 use std::collections::HashMap;
 use std::io;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use drivemount_vfs::{
     ConnectError, DriveLetter, MountBackend, MountError, Prompter, RamStatus, Secret, SecretSlot,
@@ -408,15 +408,16 @@ impl MountManager {
     /// Unmounts a drive (FR-MNT-10), or cancels a mount in progress, which is what someone asking
     /// for everything to be unmounted means. For a profile doing neither, it does nothing.
     ///
-    /// A backend may refuse while files are open on the drive (SMB, FR-SMB-04): the profile goes
-    /// from *Unmounting* back to *Mounted*, and [`force_unmount`](Self::force_unmount) is what to
-    /// send once the user has said yes.
+    /// A backend may refuse while files are open on the drive (SMB, FR-SMB-04), and a RAM disk
+    /// whose save failed (FR-RAM-06): the profile goes from *Unmounting* back to *Mounted*, and
+    /// [`force_unmount`](Self::force_unmount) is what to send once the user has said yes.
     pub async fn unmount(&self, id: Uuid) {
         self.send_unmount(id, false).await;
     }
 
-    /// Unmounts a drive even with files open on it, which lose their handles (FR-SMB-04).
-    /// Otherwise as [`unmount`](Self::unmount).
+    /// Unmounts a drive even with files open on it, which lose their handles (FR-SMB-04), and a RAM
+    /// disk without saving it, after its save failed (FR-RAM-06). Otherwise as
+    /// [`unmount`](Self::unmount).
     pub async fn force_unmount(&self, id: Uuid) {
         self.send_unmount(id, true).await;
     }
@@ -448,6 +449,23 @@ impl MountManager {
         let actors = self.actors();
         let slot = actors.get(&id)?.ram.lock();
         slot.unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// *Save now* on a mounted RAM disk's page (FR-RAM-05): saves its image whether or not anything
+    /// changed, and gives the time it was taken at. The state stays as it is; how the save goes is
+    /// in [`ram_status`](Self::ram_status) too.
+    ///
+    /// # Errors
+    ///
+    /// [`MountError::SaveFailed`], with the previous image kept, or [`MountError::NotSupported`]
+    /// for a profile that is not a mounted RAM disk with an image.
+    pub async fn save_now(&self, id: Uuid) -> Result<SystemTime, MountError> {
+        let inbox = self.inbox(id).ok_or(MountError::NotSupported)?;
+        let (reply, answer) = oneshot::channel();
+        if inbox.send(Message::SaveNow { reply }).await.is_err() {
+            return Err(MountError::NotSupported);
+        }
+        answer.await.unwrap_or(Err(MountError::NotSupported))
     }
 
     /// Every drive letter a mount holds now, from when it is chosen until the mount ends (spec §5.5):
@@ -586,20 +604,45 @@ impl MountManager {
         .map_err(|error| SaveError::Io(io::Error::other(error.to_string())))?
     }
 
-    /// App quit or sign-out: unmounts everything, and returns when that is done (spec §5.5). The
-    /// manager does nothing after this.
+    /// App quit or sign-out: unmounts everything, saving the RAM disks that keep an image, and
+    /// returns when that is done (spec §5.5). The manager does nothing after this.
     pub async fn shutdown(&self) {
-        let actors: Vec<ActorHandle> = self.actors().drain().map(|(_, actor)| actor).collect();
-        let mut stopped = Vec::with_capacity(actors.len());
-        for actor in &actors {
+        self.shutdown_within(Duration::MAX, &[]).await;
+    }
+
+    /// The session's end (FR-APP-05): unmounts everything at once, as [`shutdown`](Self::shutdown)
+    /// does, and waits for the profiles in `saving` however long they take (OD-9), and for the rest
+    /// until `limit` from now, or until those are done if that is later: the process is still
+    /// there. Returns whether every drive was gone by then.
+    pub async fn shutdown_within(&self, limit: Duration, saving: &[Uuid]) -> bool {
+        let deadline = tokio::time::Instant::now().checked_add(limit);
+        let actors: Vec<(Uuid, ActorHandle)> = self.actors().drain().collect();
+        let (mut first, mut rest) = (Vec::new(), Vec::new());
+        for (id, actor) in &actors {
             let (reply, answer) = oneshot::channel();
             if actor.inbox.send(Message::Shutdown { reply }).await.is_ok() {
-                stopped.push(answer);
+                if saving.contains(id) {
+                    first.push(answer);
+                } else {
+                    rest.push(answer);
+                }
             }
         }
-        for answer in stopped {
+        for answer in first {
             // A task that is gone has nothing left to stop.
             let _ = answer.await;
+        }
+        let rest = async {
+            for answer in rest {
+                let _ = answer.await;
+            }
+        };
+        match deadline {
+            Some(deadline) => tokio::time::timeout_at(deadline, rest).await.is_ok(),
+            None => {
+                rest.await;
+                true
+            }
         }
     }
 }

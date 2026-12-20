@@ -82,6 +82,17 @@ struct Mock {
     reconnects_itself: AtomicBool,
     /// What `MountBackend::ram_status` follows, for a backend that is a RAM disk.
     ram: Option<watch::Sender<RamStatus>>,
+    /// Whether saving fails, as a RAM disk's can on a full disk (FR-RAM-06): a plain unmount and
+    /// *Save now* say so.
+    save_fails: AtomicBool,
+    /// Calls of `MountBackend::save_now` that worked.
+    saved_now: AtomicUsize,
+    /// Calls of `MountBackend::unmount_without_saving`, also counted in `unmounts`.
+    without_saving: AtomicUsize,
+    /// How long `MountBackend::unmount_forced` takes for the profiles named, as a big save.
+    slow_forced: Mutex<HashMap<String, Duration>>,
+    /// The profiles whose forced unmount finished.
+    forced_done: Mutex<Vec<String>>,
 }
 
 impl Default for Mock {
@@ -111,6 +122,11 @@ impl Default for Mock {
             forced_unmounts: AtomicUsize::default(),
             reconnects_itself: AtomicBool::new(false),
             ram: None,
+            save_fails: AtomicBool::new(false),
+            saved_now: AtomicUsize::default(),
+            without_saving: AtomicUsize::default(),
+            slow_forced: Mutex::default(),
+            forced_done: Mutex::default(),
         }
     }
 }
@@ -171,7 +187,8 @@ impl Mock {
     }
 }
 
-struct MockBackend(Arc<Mock>);
+/// The mock, and the name of the profile it was made for.
+struct MockBackend(Arc<Mock>, String);
 
 impl Drop for MockBackend {
     fn drop(&mut self) {
@@ -208,6 +225,9 @@ impl MountBackend for MockBackend {
         if self.0.files_open.load(Ordering::SeqCst) {
             return Err(MountError::FilesOpen(letter('Z')));
         }
+        if self.0.save_fails.load(Ordering::SeqCst) {
+            return Err(disk_full());
+        }
         match self.0.next_unmount.lock().unwrap().take() {
             Some(error) => Err(error),
             None => Ok(()),
@@ -217,10 +237,28 @@ impl MountBackend for MockBackend {
     async fn unmount_forced(&self) -> Result<(), MountError> {
         self.0.unmounts.fetch_add(1, Ordering::SeqCst);
         self.0.forced_unmounts.fetch_add(1, Ordering::SeqCst);
+        let slow = self.0.slow_forced.lock().unwrap().get(&self.1).copied();
+        if let Some(slow) = slow {
+            tokio::time::sleep(slow).await;
+        }
+        self.0.forced_done.lock().unwrap().push(self.1.clone());
         match self.0.next_unmount.lock().unwrap().take() {
             Some(error) => Err(error),
             None => Ok(()),
         }
+    }
+
+    async fn unmount_without_saving(&self) -> Result<(), MountError> {
+        self.0.without_saving.fetch_add(1, Ordering::SeqCst);
+        self.unmount_forced().await
+    }
+
+    async fn save_now(&self) -> Result<std::time::SystemTime, MountError> {
+        if self.0.save_fails.load(Ordering::SeqCst) {
+            return Err(disk_full());
+        }
+        self.0.saved_now.fetch_add(1, Ordering::SeqCst);
+        Ok(std::time::UNIX_EPOCH + Duration::from_secs(1_800_000_000))
     }
 
     fn reconnects_itself(&self) -> bool {
@@ -291,7 +329,10 @@ impl BackendFactory for MockFactory {
         self.0.alive.fetch_add(1, Ordering::SeqCst);
         let made_for = (profile.name.clone(), settings.letter_conflict);
         self.0.made_for.lock().unwrap().push(made_for);
-        Ok(Box::new(MockBackend(Arc::clone(&self.0))))
+        Ok(Box::new(MockBackend(
+            Arc::clone(&self.0),
+            profile.name.clone(),
+        )))
     }
 
     async fn test(
@@ -450,6 +491,13 @@ fn sftp_mut(profile: &mut Profile) -> &mut SftpProfile {
         panic!("not SFTP");
     };
     sftp
+}
+
+fn disk_full() -> MountError {
+    MountError::SaveFailed {
+        letter: letter('R'),
+        reason: "there is not enough space on the disk".to_owned(),
+    }
 }
 
 fn letter(character: char) -> DriveLetter {
@@ -3319,6 +3367,7 @@ async fn a_mounted_ram_disk_says_what_it_holds_until_it_is_unmounted() {
     ram.send_replace(RamStatus {
         holds_data: true,
         loading: None,
+        ..RamStatus::default()
     });
     assert!(status.has_changed().unwrap());
     assert!(status.borrow().holds_data);
@@ -3353,6 +3402,7 @@ async fn a_ram_disk_can_be_followed_while_it_loads() {
     ram.send_replace(RamStatus {
         holds_data: false,
         loading: Some(40),
+        ..RamStatus::default()
     });
     assert_eq!(status.borrow().loading, Some(40));
 
@@ -3395,4 +3445,176 @@ async fn other_drives_have_no_ram_status() {
     let mut world = world(vec![profile]);
     world.mounted(id).await;
     assert!(world.manager.ram_status(id).is_none());
+}
+
+// Saving RAM disks (FR-RAM-05, FR-RAM-06, M5-08). The backend does the saving; the manager decides
+// which unmount saves, keeps the drive when a save fails, and waits for saves at the session's end.
+
+#[tokio::test]
+async fn an_unmount_whose_save_failed_keeps_the_drive_until_unmounted_anyway() {
+    let profile = a_ram_disk("Scratch", 64);
+    let id = profile.id;
+    let mut world = world(vec![profile]);
+    let mounted = world.mounted(id).await;
+    world.mock.save_fails.store(true, Ordering::SeqCst);
+
+    world.manager.unmount(id).await;
+    assert_eq!(world.next_state().await, MountState::Unmounting);
+    let event = world.next_event().await;
+    assert_eq!(event.state, MountState::Mounted, "for the user to be asked");
+    assert_eq!(event.detail, mounted.detail);
+    assert_eq!(world.mock.alive(), 1);
+
+    // "Unmount anyway and lose the changes": nothing is saved.
+    world.manager.force_unmount(id).await;
+    assert_eq!(world.next_state().await, MountState::Unmounting);
+    assert_eq!(world.next_state().await, MountState::Disconnected);
+    assert_eq!(world.mock.without_saving.load(Ordering::SeqCst), 1);
+    assert_eq!(world.mock.alive(), 0);
+}
+
+#[tokio::test]
+async fn quit_and_sign_out_save_and_delete_does_not() {
+    let (first, second) = (a_ram_disk("First", 64), a_ram_disk("Second", 64));
+    let (first_id, second_id) = (first.id, second.id);
+    let mut world = world(vec![first, second]);
+    world.mounted(first_id).await;
+    world.mounted(second_id).await;
+    // A failed save does not keep a drive that nobody can be asked about (FR-RAM-06).
+    world.mock.save_fails.store(true, Ordering::SeqCst);
+
+    world.manager.delete(first_id).await.unwrap();
+    assert_eq!(world.mock.without_saving.load(Ordering::SeqCst), 1);
+    timeout(PATIENCE, world.manager.shutdown()).await.unwrap();
+    assert_eq!(
+        world.mock.without_saving.load(Ordering::SeqCst),
+        1,
+        "shutdown saves"
+    );
+    assert_eq!(world.mock.forced_unmounts(), 2);
+    assert_eq!(world.mock.alive(), 0);
+}
+
+#[tokio::test]
+async fn save_now_saves_a_mounted_disk_and_changes_no_state() {
+    let profile = a_ram_disk("Scratch", 64);
+    let id = profile.id;
+    let mut world = world(vec![profile]);
+    assert_eq!(
+        world.manager.save_now(id).await,
+        Err(MountError::NotSupported),
+        "not mounted"
+    );
+    assert_eq!(
+        world.manager.save_now(Uuid::new_v4()).await,
+        Err(MountError::NotSupported)
+    );
+
+    world.mounted(id).await;
+    let saved = world.manager.save_now(id).await.unwrap();
+    assert_eq!(
+        saved,
+        std::time::UNIX_EPOCH + Duration::from_secs(1_800_000_000)
+    );
+    assert_eq!(world.mock.saved_now.load(Ordering::SeqCst), 1);
+
+    world.mock.save_fails.store(true, Ordering::SeqCst);
+    assert_eq!(world.manager.save_now(id).await, Err(disk_full()));
+    world.no_more_events(id).await;
+    assert_eq!(world.state(id), MountState::Mounted);
+}
+
+#[tokio::test]
+async fn save_now_while_connecting_is_refused_without_stopping_the_mount() {
+    let profile = a_ram_disk("Scratch", 64);
+    let id = profile.id;
+    let mut world = world(vec![profile]);
+    world.hanging(id).await;
+    assert_eq!(
+        world.manager.save_now(id).await,
+        Err(MountError::NotSupported)
+    );
+    assert_eq!(world.state(id), MountState::Connecting);
+}
+
+/// FR-APP-05, OD-9: at the session's end a save takes as long as it takes, and the other drives
+/// are waited for until the limit, or until the saves are done.
+#[tokio::test(start_paused = true)]
+async fn the_session_end_waits_for_saves_and_gives_the_rest_their_limit() {
+    let (saving, stuck, quick) = (a_ram_disk("Saving", 64), named("Stuck"), named("Quick"));
+    let ids = [saving.id, stuck.id, quick.id];
+    let mut world = world(vec![saving, stuck, quick]);
+    for id in ids {
+        world.mounted(id).await;
+    }
+    {
+        let mut slow = world.mock.slow_forced.lock().unwrap();
+        slow.insert("Saving".to_owned(), Duration::from_secs(30));
+        slow.insert("Stuck".to_owned(), Duration::from_secs(3600));
+    }
+
+    let started = tokio::time::Instant::now();
+    let all_gone = world
+        .manager
+        .shutdown_within(Duration::from_secs(4), &[ids[0]])
+        .await;
+    assert!(!all_gone, "Stuck was not");
+    let took = started.elapsed();
+    assert!(
+        took >= Duration::from_secs(30) && took < Duration::from_secs(31),
+        "{took:?}"
+    );
+    let done = world.mock.forced_done.lock().unwrap().clone();
+    assert!(done.contains(&"Saving".to_owned()), "{done:?}");
+    assert!(done.contains(&"Quick".to_owned()), "{done:?}");
+    assert!(!done.contains(&"Stuck".to_owned()), "{done:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn with_nothing_to_save_the_session_end_waits_only_up_to_its_limit() {
+    let (stuck, quick) = (named("Stuck"), named("Quick"));
+    let ids = [stuck.id, quick.id];
+    let mut world = world(vec![stuck, quick]);
+    for id in ids {
+        world.mounted(id).await;
+    }
+    world
+        .mock
+        .slow_forced
+        .lock()
+        .unwrap()
+        .insert("Stuck".to_owned(), Duration::from_secs(3600));
+
+    let started = tokio::time::Instant::now();
+    assert!(
+        !world
+            .manager
+            .shutdown_within(Duration::from_secs(4), &[])
+            .await
+    );
+    let took = started.elapsed();
+    assert!(
+        took >= Duration::from_secs(4) && took < Duration::from_secs(5),
+        "{took:?}"
+    );
+}
+
+#[tokio::test]
+async fn the_session_end_says_when_everything_went_in_time() {
+    let (first, second) = (a_ram_disk("First", 64), named("Second"));
+    let ids = [first.id, second.id];
+    let mut world = world(vec![first, second]);
+    for id in ids {
+        world.mounted(id).await;
+    }
+    let all_gone = timeout(
+        PATIENCE,
+        world
+            .manager
+            .shutdown_within(Duration::from_secs(4), &[ids[0]]),
+    )
+    .await
+    .unwrap();
+    assert!(all_gone);
+    assert_eq!(world.mock.alive(), 0);
 }

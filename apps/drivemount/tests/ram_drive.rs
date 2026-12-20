@@ -567,3 +567,93 @@ async fn an_image_bigger_than_the_disk_does_not_mount() {
     assert_eq!(size, 16 * MIB);
     assert!(needs > 17 * MIB, "{needs}");
 }
+
+/// What the image says it holds, by its generation.
+fn generation(files: &ImageFiles) -> Option<u64> {
+    files.info().unwrap().map(|info| info.header.generation)
+}
+
+/// FR-RAM-05 through a drive (M5-08): what is written to a mode 2 disk is saved at unmount and
+/// comes back at the next mount; an unmount with nothing changed writes nothing; *Save now* writes
+/// whatever the disk holds.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs WinFsp"]
+async fn a_mode_2_disk_keeps_what_was_written_across_an_unmount() {
+    let images = TempDir::new().unwrap();
+    let saved = kept_disk("RAM kept M5-08", 64, images.path());
+    let id = saved.id;
+    let files = ImageFiles::new(images.path().to_owned(), false, id);
+    let mut world = world(vec![saved]);
+
+    let letter = world.mounted(id).await;
+    tokio::task::block_in_place(|| {
+        fs::create_dir(root(letter).join("Docs")).unwrap();
+        fs::write(root(letter).join("Docs").join("Notes.txt"), "kept").unwrap();
+        fs::write(root(letter).join("big"), vec![9; 5 * MIB as usize]).unwrap();
+    });
+    world.unmounted(id).await;
+    assert_eq!(generation(&files), Some(1));
+
+    let letter = world.mounted(id).await;
+    let (notes, big) = tokio::task::block_in_place(|| {
+        (
+            fs::read_to_string(root(letter).join("Docs").join("Notes.txt")).unwrap(),
+            fs::read(root(letter).join("big")).unwrap(),
+        )
+    });
+    assert_eq!(notes, "kept");
+    assert_eq!(big, vec![9; 5 * MIB as usize]);
+    let status = world.manager.ram_status(id).unwrap().borrow().clone();
+    assert!(status.last_saved.is_some(), "the image's time");
+
+    let before = SystemTime::now();
+    let saved_at = world.manager.save_now(id).await.unwrap();
+    assert!(saved_at >= before);
+    assert_eq!(
+        generation(&files),
+        Some(2),
+        "Save now writes even unchanged"
+    );
+    let status = world.manager.ram_status(id).unwrap().borrow().clone();
+    assert_eq!(status.last_saved, Some(saved_at));
+    assert_eq!(status.save_failed, None);
+
+    // Reading changed nothing since, so the unmount writes nothing.
+    let written = fs::metadata(files.image()).unwrap().modified().unwrap();
+    world.unmounted(id).await;
+    assert_eq!(generation(&files), Some(2));
+    assert_eq!(
+        fs::metadata(files.image()).unwrap().modified().unwrap(),
+        written
+    );
+}
+
+/// FR-APP-05, OD-9 through a drive: the session's end saves a mode 2 disk however long it takes,
+/// and the image has what was written just before.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs WinFsp"]
+async fn the_session_end_saves_a_mode_2_disk() {
+    let images = TempDir::new().unwrap();
+    let saved = kept_disk("RAM session M5-08", 256, images.path());
+    let id = saved.id;
+    let files = ImageFiles::new(images.path().to_owned(), false, id);
+    let mut world = world(vec![saved]);
+
+    let letter = world.mounted(id).await;
+    tokio::task::block_in_place(|| {
+        fs::write(root(letter).join("last"), vec![3; 128 * MIB as usize]).unwrap();
+    });
+    // A limit no save of 128 MiB keeps to, which the save is not held to.
+    let all_gone = world
+        .manager
+        .shutdown_within(Duration::from_millis(1), &[id])
+        .await;
+    assert!(all_gone);
+    assert!(is_letter_free(letter).unwrap(), "the drive is gone");
+    let loaded = files
+        .load(256 * MIB, |_| std::ops::ControlFlow::Continue(()))
+        .unwrap()
+        .unwrap();
+    assert_eq!(loaded.header.generation, 1);
+    assert_eq!(loaded.header.data_bytes, 128 * MIB);
+}

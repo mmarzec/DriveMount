@@ -13,7 +13,7 @@ use slint::SharedString;
 use super::Texts;
 
 /// An error as the user sees it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ShownError {
     /// The code of spec §7.8, for the log. It is not shown (NFR-UX-03).
     pub code: &'static str,
@@ -110,9 +110,38 @@ pub fn shown_error_among(texts: &Texts<'_>, error: &MountError, own: &[DriveLett
             ),
             Some(texts.invoke_ram_full_hint()),
         ),
+        // Without the time and disk, which the row and toast have: see `shown_save_error`.
+        MountError::SaveFailed { letter, reason } => ShownError::new(
+            "E-RAM-SAVE",
+            texts.invoke_ram_save_failed(letter.to_string().into(), reason.into()),
+            None,
+        ),
         // The manager keeps the drive mounted on this; it is no row's error (FR-SMB-04).
-        MountError::FilesOpen(_) | MountError::Other(_) => internal(texts),
+        MountError::FilesOpen(_) | MountError::NotSupported | MountError::Other(_) => {
+            internal(texts)
+        }
     }
+}
+
+/// E-RAM-SAVE as the row and the toast show it (FR-RAM-06): `kept` is when the image kept was
+/// saved, as "14:02", `None` when there is none, and `disk` is where its folder is.
+#[must_use]
+pub fn shown_save_error(
+    texts: &Texts<'_>,
+    letter: DriveLetter,
+    reason: &str,
+    kept: Option<&str>,
+    disk: &str,
+) -> ShownError {
+    let hint = match kept {
+        Some(time) => texts.invoke_ram_save_kept(time.into(), disk.into()),
+        None => texts.invoke_ram_save_none_kept(disk.into()),
+    };
+    ShownError::new(
+        "E-RAM-SAVE",
+        texts.invoke_ram_save_failed(letter.to_string().into(), reason.into()),
+        Some(hint),
+    )
 }
 
 fn internal(texts: &Texts<'_>) -> ShownError {

@@ -127,11 +127,26 @@ async fn follow_events(
     to_ui: ToUi,
 ) {
     let mut ram = HashMap::new();
+    show_last_saved(&manager, &to_ui, None).await;
     loop {
         match events.recv().await {
             Ok(event) => {
                 follow_ram(&manager, &to_ui, &mut ram, &event);
+                // What the disk says now goes first: an unmount refused for a failed save is
+                // asked about with the failure's reason (FR-RAM-06).
+                if let Some(status) = manager.ram_status(event.id) {
+                    let (id, now) = (event.id, status.borrow().clone());
+                    to_ui(Box::new(move |ui| ui.set_ram_status(id, &now)));
+                }
+                let (id, gone) = (
+                    event.id,
+                    matches!(event.state, MountState::Disconnected | MountState::Error(_)),
+                );
                 to_ui(Box::new(move |ui| ui.apply_event(&event)));
+                // After the row has left *Unmounting*: the image may have changed at the end.
+                if gone {
+                    show_last_saved(&manager, &to_ui, Some(id)).await;
+                }
             }
             Err(RecvError::Lagged(missed)) => {
                 warn!(
@@ -220,17 +235,10 @@ async fn ram_status_of(manager: &MountManager, id: Uuid) -> Option<watch::Receiv
 async fn pass_on(mut status: watch::Receiver<RamStatus>, id: Uuid, to_ui: &ToUi) {
     let mut told: Option<RamStatus> = None;
     loop {
-        let now = *status.borrow_and_update();
-        if told != Some(now) {
-            if told.map(|told| told.loading) != Some(now.loading) {
-                to_ui(Box::new(move |ui| ui.set_ram_loading(id, now.loading)));
-            }
-            if told.map(|told| told.holds_data) != Some(now.holds_data) {
-                to_ui(Box::new(move |ui| {
-                    ui.set_ram_holds_data(id, now.holds_data)
-                }));
-            }
-            told = Some(now);
+        let now = status.borrow_and_update().clone();
+        if told.as_ref() != Some(&now) {
+            told = Some(now.clone());
+            to_ui(Box::new(move |ui| ui.set_ram_status(id, &now)));
             // Whatever changed meanwhile is read after the pause.
             tokio::time::sleep(RAM_STATUS_PACE).await;
             continue;
@@ -240,6 +248,46 @@ async fn pass_on(mut status: watch::Receiver<RamStatus>, id: Uuid, to_ui: &ToUi)
             return;
         }
     }
+}
+
+/// Tells the window when the images of the RAM disks that keep one were saved, as their files
+/// say, for *Last saved* on a disk that is not mounted (FR-RAM-05): every such disk, or only `id`'s
+/// once it is unmounted. A mounted disk's status says so itself.
+async fn show_last_saved(manager: &MountManager, to_ui: &ToUi, id: Option<Uuid>) {
+    let config = manager.config().await;
+    let files: Vec<_> = config
+        .profiles
+        .iter()
+        .filter(|profile| id.is_none_or(|id| id == profile.id))
+        .filter_map(|profile| match &profile.protocol {
+            Protocol::Ram(ram) => {
+                ram_image_files(profile.id, ram, files::replace).map(|files| (profile.id, files))
+            }
+            _ => None,
+        })
+        .collect();
+    if files.is_empty() {
+        return;
+    }
+    let read = tokio::task::spawn_blocking(move || {
+        files
+            .into_iter()
+            .map(|(id, files)| {
+                // A missing or damaged image says so at mount; here it is only "Never".
+                let saved = files.info().ok().flatten().map(|info| info.header.saved_at);
+                (id, saved)
+            })
+            .collect::<Vec<_>>()
+    })
+    .await;
+    let Ok(read) = read else {
+        return;
+    };
+    to_ui(Box::new(move |ui| {
+        for (id, saved) in read {
+            ui.set_ram_last_saved(id, saved);
+        }
+    }));
 }
 
 /// Saves the settings the page asks for, one change after another, so that a later one is never
@@ -458,9 +506,15 @@ impl Engine {
                     to_ui(Box::new(move |ui| ui.image_folder_picked(path)));
                 });
             }
-            // M5-08 saves images; until then the page does not offer it.
+            // How it went reaches the row and the page as the disk's status: *Saving… 40%*, then
+            // the time or E-RAM-SAVE (FR-RAM-05, FR-RAM-06).
             UiCommand::SaveNow(id) => {
-                warn!(%id, "this DriveMount does not save RAM disk images yet");
+                tokio::spawn(async move {
+                    match manager.save_now(id).await {
+                        Ok(saved_at) => info!(%id, ?saved_at, "saved a RAM disk on request"),
+                        Err(error) => warn!(%id, %error, "Save now did not save"),
+                    }
+                });
             }
             UiCommand::OpenFileLocation(file) => {
                 on_a_thread_of_its_own(move || {
