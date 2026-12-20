@@ -30,10 +30,14 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use drivemount_ram::RamFs;
 use drivemount_vfs::{Connector, RemoteFs};
 use drivemount_winfsp::{Caching, Volume, VolumeConfig};
 use support::{Probe, Sftp, TrustOnce, eventually, free_letter, unique_slug};
 use tokio::runtime::Runtime;
+
+/// A RAM disk's size: what the suite writes fits many times over.
+const RAM_DISK: u64 = 1 << 30;
 
 /// The longest any one test may take. The longest that passes here takes a few seconds.
 const TEST_LIMIT: Duration = Duration::from_secs(120);
@@ -76,10 +80,11 @@ fn workspace() -> PathBuf {
         .to_owned()
 }
 
-/// `name  # reason`, one to a line, or `sftp: name  # reason` for one that only applies over SFTP. A
-/// line without a reason is an error, as is a name the suite does not have, so that this list cannot
-/// go stale without notice.
-fn exclusions(sftp: bool) -> BTreeMap<String, String> {
+/// `name  # reason`, one to a line, or `scope: name  # reason` for one that only applies to one
+/// drive: `sftp` (over SFTP) or `ram` (a RAM disk's). A line without a reason is an error, as is a
+/// name the suite does not have or a scope no drive has, so that this list cannot go stale without
+/// notice.
+fn exclusions(scope: &str) -> BTreeMap<String, String> {
     let text = fs::read_to_string(workspace().join(r"tests\winfsp-tests-exclusions.txt")).unwrap();
     text.lines()
         .map(str::trim)
@@ -90,8 +95,11 @@ fn exclusions(sftp: bool) -> BTreeMap<String, String> {
                 .unwrap_or_else(|| panic!("no reason given: {line}"));
             (name.trim().to_owned(), reason.trim().to_owned())
         })
-        .filter_map(|(name, reason)| match name.strip_prefix("sftp:") {
-            Some(name) => sftp.then(|| (name.trim().to_owned(), reason)),
+        .filter_map(|(name, reason)| match name.split_once(':') {
+            Some((only, name)) => {
+                assert!(SCOPES.contains(&only), "no such scope: {only}");
+                (only == scope).then(|| (name.trim().to_owned(), reason))
+            }
             None => Some((name, reason)),
         })
         .collect()
@@ -124,17 +132,13 @@ enum Outcome {
 }
 
 /// Runs one test in `directory`.
-fn run_one(name: &str, directory: &Path, share: &str) -> Outcome {
+fn run_one(name: &str, directory: &Path, share: Option<&str>) -> Outcome {
     fs::create_dir(directory).unwrap();
     let log = tempfile::NamedTempFile::new().unwrap();
     let mut child = Command::new(program())
         .env("PATH", path_with_winfsp())
-        .args([
-            "--external",
-            "--resilient",
-            "--case-insensitive-cmp",
-            &format!("--share-prefix={share}"),
-        ])
+        .args(["--external", "--resilient", "--case-insensitive-cmp"])
+        .args(share.map(|share| format!("--share-prefix={share}")))
         .arg(format!("+{name}"))
         .current_dir(directory)
         .stdin(Stdio::null())
@@ -163,19 +167,13 @@ fn run_one(name: &str, directory: &Path, share: &str) -> Outcome {
     }
 }
 
-/// Runs everything not excluded on a drive over `fs`, and fails with a list of what failed.
-fn run_suite(fs: Arc<dyn RemoteFs>, runtime: &Runtime, what: &str, sftp: bool) {
-    let excluded = exclusions(sftp);
-    let tests = all_tests();
-    assert!(!tests.is_empty(), "the suite lists no tests");
-    for name in excluded.keys() {
-        assert!(
-            tests.contains(name),
-            "excluded but not in the suite: {name}"
-        );
-    }
+/// The scopes an exclusion can name, besides every drive.
+const SCOPES: [&str; 3] = ["memfs", "sftp", "ram"];
 
-    let config = VolumeConfig {
+/// The drive the suite runs on: a network drive over a server's file system, as the app makes one,
+/// or a RAM disk's, as a local disk or a network drive (spec §5.11).
+fn server_drive() -> VolumeConfig {
+    VolumeConfig {
         slug: unique_slug(),
         label: "winfsp-tests".to_owned(),
         file_system_name: "DM-SFTP".to_owned(),
@@ -186,8 +184,41 @@ fn run_suite(fs: Arc<dyn RemoteFs>, runtime: &Runtime, what: &str, sftp: bool) {
         network_drive: true,
         threads: 0,
         read_only: false,
-    };
-    let share = format!(r"\drivemount\{}", config.slug);
+    }
+}
+
+fn ram_drive(network_drive: bool) -> VolumeConfig {
+    VolumeConfig {
+        file_system_name: "DM-RAM".to_owned(),
+        caching: Caching::Local,
+        network_drive,
+        ..server_drive()
+    }
+}
+
+/// Runs everything not excluded on a drive over `fs`, and fails with a list of what failed. `scope`
+/// picks the exclusions that apply to this drive only.
+fn run_suite(
+    fs: Arc<dyn RemoteFs>,
+    config: VolumeConfig,
+    runtime: &Runtime,
+    what: &str,
+    scope: &str,
+) {
+    let excluded = exclusions(scope);
+    let tests = all_tests();
+    assert!(!tests.is_empty(), "the suite lists no tests");
+    for name in excluded.keys() {
+        assert!(
+            tests.contains(name),
+            "excluded but not in the suite: {name}"
+        );
+    }
+
+    // A local disk has no share: the suite's share tests then open the drive by its letter.
+    let share = config
+        .network_drive
+        .then(|| format!(r"\drivemount\{}", config.slug));
     let volume = Volume::new(fs, config, runtime.handle().clone());
     let letter = free_letter();
     volume.start(letter).unwrap();
@@ -203,7 +234,7 @@ fn run_suite(fs: Arc<dyn RemoteFs>, runtime: &Runtime, what: &str, sftp: bool) {
     for (index, name) in to_run.iter().enumerate() {
         let directory = root.join(format!("t{index}"));
         let start = Instant::now();
-        let outcome = run_one(name, &directory, &share);
+        let outcome = run_one(name, &directory, share.as_deref());
         let took = start.elapsed();
         match outcome {
             Outcome::Passed => {
@@ -239,7 +270,13 @@ fn run_suite(fs: Arc<dyn RemoteFs>, runtime: &Runtime, what: &str, sftp: bool) {
 #[ignore = "needs winfsp-tests: see the top of this file"]
 fn winfsp_tests_pass_on_a_drive_over_memfs() {
     let runtime = Runtime::new().unwrap();
-    run_suite(Arc::new(Probe::default()), &runtime, "MemFs", false);
+    run_suite(
+        Arc::new(Probe::default()),
+        server_drive(),
+        &runtime,
+        "MemFs",
+        "memfs",
+    );
 }
 
 #[test]
@@ -252,6 +289,25 @@ fn winfsp_tests_pass_on_a_drive_over_sftp() {
         let fs = sftp.connector.connect(&TrustOnce::default()).await.unwrap();
         (sftp, fs)
     });
-    run_suite(fs, &runtime, "SFTP", true);
+    run_suite(fs, server_drive(), &runtime, "SFTP", "sftp");
     drop(sftp);
+}
+
+/// A RAM disk's drive, as the app makes it (M5-09): `RamFs` straight under the adapter, WinFsp's
+/// kernel cache on, a local disk.
+#[test]
+#[ignore = "needs winfsp-tests: see the top of this file"]
+fn winfsp_tests_pass_on_a_ram_disk() {
+    let runtime = Runtime::new().unwrap();
+    let fs = Arc::new(RamFs::new(RAM_DISK));
+    run_suite(fs, ram_drive(false), &runtime, "RAM", "ram");
+}
+
+/// The same shown as a network drive (FR-RAM-09).
+#[test]
+#[ignore = "needs winfsp-tests: see the top of this file"]
+fn winfsp_tests_pass_on_a_ram_disk_shown_as_a_network_drive() {
+    let runtime = Runtime::new().unwrap();
+    let fs = Arc::new(RamFs::new(RAM_DISK));
+    run_suite(fs, ram_drive(true), &runtime, "RAM, network drive", "ram");
 }

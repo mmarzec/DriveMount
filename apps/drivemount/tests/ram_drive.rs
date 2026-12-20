@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! A RAM disk through the manager and the real factory, onto a real drive (M5-05): the `fsx`-style
-//! exerciser as a local disk and as a network drive (FR-RAM-09), 100,000 small files in one folder
+//! exerciser as a local disk and as a network drive (FR-RAM-09), and for 100,000 operations, on its
+//! own and on a mode 2 disk mounted again every 10,000 (M5-09), 100,000 small files in one folder
 //! at a steady rate (spec §5.11: no `CachedFs`), a full disk (FR-RAM-02), and the process's memory
 //! after an unmount (FR-RAM-10). These need WinFsp, and tell Explorer about their drives.
 //!
@@ -214,8 +215,8 @@ fn space(letter: DriveLetter) -> (u64, u64) {
     (total, free)
 }
 
-/// This process's committed private memory, in bytes.
-fn private_bytes() -> u64 {
+/// This process's committed private memory and its working set, in bytes.
+fn process_memory() -> (u64, u64) {
     let mut counters = PROCESS_MEMORY_COUNTERS_EX {
         cb: u32::try_from(size_of::<PROCESS_MEMORY_COUNTERS_EX>()).unwrap(),
         ..Default::default()
@@ -230,7 +231,7 @@ fn private_bytes() -> u64 {
         .ok()
         .unwrap();
     }
-    counters.PrivateUsage as u64
+    (counters.PrivateUsage as u64, counters.WorkingSetSize as u64)
 }
 
 /// What the whole system has: the kernel's non-paged pool and the memory still available, in bytes.
@@ -249,9 +250,10 @@ fn system_memory() -> (u64, u64) {
 }
 
 /// Plan M5-05: `fsx` 10,000 operations on a RAM drive, as a local disk and as a network drive, with
-/// what each looks like to Windows (FR-RAM-09). The next mount is a new, empty disk (mode *None*).
-async fn fsx_on(network_drive: bool) {
-    let ops = exerciser::from_env("FSX_OPS", exerciser::DEFAULT_OPS);
+/// what each looks like to Windows (FR-RAM-09); M5-09: 100,000. `FSX_OPS` sets the number instead.
+/// The next mount is a new, empty disk (mode *None*).
+async fn fsx_on(network_drive: bool, ops: u64) {
+    let ops = exerciser::from_env("FSX_OPS", ops);
     let seed = exerciser::from_env("FSX_SEED", exerciser::DEFAULT_SEED);
     let name = if network_drive {
         "RAM net M5-05"
@@ -304,13 +306,67 @@ async fn fsx_on(network_drive: bool) {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs WinFsp"]
 async fn fsx_on_a_local_ram_disk_loses_nothing() {
-    fsx_on(false).await;
+    fsx_on(false, exerciser::DEFAULT_OPS).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs WinFsp"]
 async fn fsx_on_a_ram_disk_shown_as_a_network_drive_loses_nothing() {
-    fsx_on(true).await;
+    fsx_on(true, exerciser::DEFAULT_OPS).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs WinFsp"]
+async fn fsx_a_hundred_thousand_operations_on_a_ram_disk_lose_nothing() {
+    fsx_on(false, 100_000).await;
+}
+
+/// Plan M5-09: `fsx` 100,000 operations on a mode 2 disk, unmounted and mounted again every 10,000
+/// (`FSX_OPS`, `FSX_PART`). Each unmount saves the image and each mount loads it, so the file the
+/// next part starts from has been through an image; the last mount checks it once more.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs WinFsp"]
+async fn fsx_on_a_mode_2_disk_unmounted_and_mounted_every_10_000_operations_loses_nothing() {
+    let ops = exerciser::from_env("FSX_OPS", 100_000);
+    let part = exerciser::from_env("FSX_PART", 10_000).min(ops);
+    let seed = exerciser::from_env("FSX_SEED", exerciser::DEFAULT_SEED);
+    let parts = ops.div_ceil(part);
+    let images = TempDir::new().unwrap();
+    let saved = kept_disk("RAM fsx M5-09", 64, images.path());
+    let id = saved.id;
+    let files = ImageFiles::new(images.path().to_owned(), false, id);
+    let mut world = world(vec![saved]);
+
+    let start = Instant::now();
+    let mut copy = Vec::new();
+    for number in 0..parts {
+        let letter = world.mounted(id).await;
+        let file = root(letter).join("fsx").join("fsx");
+        let ops = part.min(ops - number * part);
+        let seed = seed.wrapping_add(number);
+        copy = tokio::task::block_in_place(|| {
+            if number == 0 {
+                fs::create_dir(file.parent().unwrap()).unwrap();
+                exerciser::run(&file, ops, seed, &mut |_, _| {})
+            } else {
+                exerciser::resume(&file, copy, ops, seed, &mut |_, _| {})
+            }
+        });
+        world.unmounted(id).await;
+        assert_eq!(generation(&files), Some(number + 1), "the unmount saved");
+    }
+    println!(
+        "{ops} operations in {parts} parts in {:?}, the file {} bytes at the end",
+        start.elapsed(),
+        copy.len()
+    );
+
+    let letter = world.mounted(id).await;
+    let file = root(letter).join("fsx").join("fsx");
+    let read = tokio::task::block_in_place(|| fs::read(&file).unwrap());
+    exerciser::compare("the file after the last mount", &read, &copy, 0, &[]);
+    world.unmounted(id).await;
+    assert_eq!(generation(&files), Some(parts), "reading changed nothing");
 }
 
 /// Plan M5-05: 100,000 files of 1 KiB in one folder, created through the drive at a steady rate.
@@ -425,55 +481,130 @@ async fn a_full_disk_says_so_and_explorer_sees_its_size() {
     world.unmounted(id).await;
 }
 
-/// FR-RAM-10: the memory goes back to Windows within a second of the unmount.
+/// FR-RAM-02 at the limit (M5-09): a file that takes all the free space Explorer is shown goes in,
+/// Explorer then sees none left, and a write past it is refused by the write itself. Before, the
+/// free space stayed as it was at the mount, and the write went into Windows' cache and failed
+/// only when written back, as a "Delayed Write Failed", the program none the wiser until it flushed.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs WinFsp and 1 GiB of memory"]
-async fn the_memory_goes_back_within_a_second_of_the_unmount() {
-    const DATA: u64 = 1024 * MIB;
-    let saved = ram_disk("RAM memory M5-05", 1100, false);
+#[ignore = "needs WinFsp"]
+async fn a_write_up_to_the_free_space_goes_in_and_one_past_it_is_refused_at_once() {
+    let saved = ram_disk("RAM limit M5-09", 16, false);
     let id = saved.id;
     let mut world = world(vec![saved]);
-    let before = private_bytes();
+    let letter = world.mounted(id).await;
+
+    let (exact, past) = tokio::task::block_in_place(|| {
+        // Both made first, as a new name takes room too.
+        let mut file = File::create(root(letter).join("exact")).unwrap();
+        let mut other = File::create(root(letter).join("past")).unwrap();
+        let (_, free) = space(letter);
+        let data = vec![0xC3_u8; usize::try_from(free).unwrap()];
+        // In pieces that do not end on a page, as a program's would not.
+        let exact = data
+            .chunks(300_001)
+            .try_for_each(|piece| file.write_all(piece))
+            .and_then(|()| file.sync_all());
+        // Windows keeps the free space it was told for a second.
+        let since = Instant::now();
+        let mut left = space(letter).1;
+        while left != 0 && since.elapsed() < Duration::from_secs(2) {
+            std::thread::sleep(Duration::from_millis(50));
+            left = space(letter).1;
+        }
+        assert_eq!(
+            left,
+            0,
+            "Explorer sees the disk full {:?} on",
+            since.elapsed()
+        );
+        // No flush: the write itself is to fail.
+        let past = other.write_all(&[1; 8192]);
+        (exact.map(|()| free), past)
+    });
+    let written = exact.expect("a write that ends at the free space goes in");
+    let refused = past.expect_err("a write past the limit goes in");
+    assert_eq!(refused.raw_os_error(), Some(DISK_FULL), "{refused}");
+    let read = tokio::task::block_in_place(|| fs::read(root(letter).join("exact")).unwrap());
+    assert_eq!(read.len() as u64, written);
+    assert!(read.iter().all(|&byte| byte == 0xC3));
+    tokio::task::block_in_place(|| fs::remove_file(root(letter).join("exact")).unwrap());
+    world.unmounted(id).await;
+}
+
+/// FR-RAM-10: the memory goes back to Windows within a second of the unmount: the private memory
+/// and the working set, after `data_mib` written to a disk of `disk_mib`.
+async fn the_memory_goes_back(disk_mib: u64, data_mib: u64) {
+    let data = data_mib * MIB;
+    let saved = ram_disk("RAM memory M5-05", disk_mib, false);
+    let id = saved.id;
+    let mut world = world(vec![saved]);
+    let (before, set_before) = process_memory();
     let letter = world.mounted(id).await;
 
     tokio::task::block_in_place(|| {
         let mut file = File::create(root(letter).join("data")).unwrap();
         let mut block = vec![0_u8; MIB as usize];
-        for index in 0..DATA / MIB {
+        for index in 0..data_mib {
             block.fill(u8::try_from(index % 251).unwrap() + 1);
             file.write_all(&block).unwrap();
         }
         // Out of Windows' cache and into the disk.
         file.sync_all().unwrap();
     });
-    let full = private_bytes();
+    let (_, free) = space(letter);
+    let (full, set_full) = process_memory();
     println!(
-        "private memory: {} MiB before, {} MiB with 1 GiB on the disk",
+        "private memory {} MiB, working set {} MiB before; {} and {} MiB with {data_mib} MiB on the \
+         disk, {} MiB free",
         before / MIB,
-        full / MIB
+        set_before / MIB,
+        full / MIB,
+        set_full / MIB,
+        free / MIB
     );
     assert!(
-        full >= before + DATA * 9 / 10,
+        full >= before + data * 9 / 10,
         "the data is in this process"
+    );
+    assert!(
+        set_full >= set_before + data * 9 / 10,
+        "and in its working set"
     );
 
     world.unmounted(id).await;
     let unmounted = Instant::now();
-    let mut after = private_bytes();
-    while after > before + DATA / 10 && unmounted.elapsed() < Duration::from_secs(1) {
+    let back =
+        |(private, set): (u64, u64)| private <= before + data / 10 && set <= set_before + data / 10;
+    let mut after = process_memory();
+    while !back(after) && unmounted.elapsed() < Duration::from_secs(1) {
         tokio::time::sleep(Duration::from_millis(20)).await;
-        after = private_bytes();
+        after = process_memory();
     }
     println!(
-        "{} MiB {:?} after the unmount",
-        after / MIB,
+        "private memory {} MiB, working set {} MiB, {:?} after the unmount",
+        after.0 / MIB,
+        after.1 / MIB,
         unmounted.elapsed()
     );
     assert!(
-        after <= before + DATA / 10,
-        "{} MiB still held a second after the unmount",
-        (after - before) / MIB
+        back(after),
+        "{} MiB private, {} MiB working set still held a second after the unmount",
+        after.0.saturating_sub(before) / MIB,
+        after.1.saturating_sub(set_before) / MIB
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs WinFsp and 1 GiB of memory"]
+async fn the_memory_goes_back_within_a_second_of_the_unmount() {
+    the_memory_goes_back(1100, 1024).await;
+}
+
+/// FR-RAM-10's own case (M5-09): a full 4 GiB disk, all but the last MiB of it one file.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs WinFsp and 4 GiB of memory"]
+async fn a_full_4_gib_disk_gives_its_memory_back_within_a_second_of_the_unmount() {
+    the_memory_goes_back(4096, 4095).await;
 }
 
 /// A mode 2 disk of `size_mib` whose image goes in `images`.

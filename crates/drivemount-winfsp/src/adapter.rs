@@ -392,6 +392,31 @@ impl Adapter {
         Ok(())
     }
 
+    /// A RAM disk's answer to a file growing from `size` to `new_size`: *disk full* if the bytes it
+    /// adds no longer fit. Windows' cache makes a file longer before it takes a write past its end,
+    /// so a write past a full disk fails when the program makes it, rather than later, when the
+    /// cache writes back, as a "Delayed Write Failed" (M5-09). `RamFs` still checks every write;
+    /// this refuses earlier what it would refuse then, as NTFS refuses a size it has no room for.
+    ///
+    /// An `allocation` is the size rounded up to a whole unit, while `RamFs` counts bytes, so up to
+    /// a unit less than its growth may be all that is needed: only more than that is refused.
+    async fn check_room(&self, size: u64, new_size: u64, allocation: bool) -> winfsp::Result<()> {
+        let slack = if allocation {
+            attrs::ALLOCATION_UNIT - 1
+        } else {
+            0
+        };
+        let growth = new_size.saturating_sub(size).saturating_sub(slack);
+        if growth == 0 {
+            return Ok(());
+        }
+        let free = self.fs.statfs().await.map_err(fail)?.free_bytes;
+        if growth > free {
+            return Err(fail(FsError::NoSpace));
+        }
+        Ok(())
+    }
+
     /// The attributes of an open file. One with a remote handle has an answer that does not depend
     /// on its path, and that is never stale: a size up to a TTL old is how readers run into the zeros
     /// of NEO's bug class (spec §5.6).
@@ -1018,10 +1043,14 @@ impl FileSystemContext for Adapter {
         self.check_writable()?;
         let path = context.path();
         let attr = self.run("set_file_size", async {
-            if set_allocation_size {
-                // Servers have no allocation to set, but cutting it short does cut the file.
+            if set_allocation_size || self.local {
                 let attr = self.attr_of(context).await.map_err(fail)?;
-                if new_size >= attr.size {
+                if self.local && new_size > attr.size {
+                    self.check_room(attr.size, new_size, set_allocation_size)
+                        .await?;
+                }
+                // Servers have no allocation to set, but cutting it short does cut the file.
+                if set_allocation_size && new_size >= attr.size {
                     return Ok(attr);
                 }
             }

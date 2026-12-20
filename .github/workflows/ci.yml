@@ -84,7 +84,8 @@ jobs:
         run: cargo test --workspace --locked
 
   # Mounted drives beyond what `test` runs on MemFs: the same tests over a real SFTP session with a
-  # server inside the test process, and WinFsp's own test suite (spec 10.3).
+  # server inside the test process, WinFsp's own test suite (spec 10.3), and RAM disks through the
+  # manager and the real factory (M5-09).
   drives:
     runs-on: windows-latest
     steps:
@@ -105,7 +106,17 @@ jobs:
         shell: powershell
         run: scripts\get-winfsp-tests.ps1
       - name: winfsp-tests, less tests/winfsp-tests-exclusions.txt
+        # MemFs, SFTP, and RAM disks as a local disk and as a network drive (M5-09).
         run: cargo test -p drivemount-winfsp --locked --test winfsp_tests -- --ignored --test-threads=1 --nocapture
+      - name: The RAM disk drive tests
+        # fsx (100,000 operations, and on a mode 2 disk mounted again every 10,000), the limit,
+        # images and saving. Left to the dev machine, as measurements rather than checks or too much
+        # for a shared runner: 100,000 files at a steady rate (twice it hung Windows), the memory
+        # given back (1 GiB and 4 GiB, read off the whole process), and tests/perf_ram.rs.
+        run: >-
+          cargo test -p drivemount --locked --test ram_drive -- --ignored --test-threads=1
+          --skip a_hundred_thousand_small_files --skip the_memory_goes_back
+          --skip gives_its_memory_back
 
   # SMB mappings through the runner's own Windows server (plan M3-05): a share and two local users
   # made for the run, so the job needs administrator rights, as GitHub-hosted runners have. Samba

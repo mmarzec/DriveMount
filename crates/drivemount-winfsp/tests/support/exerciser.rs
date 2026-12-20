@@ -5,7 +5,8 @@
 //!
 //! It needs only the standard library and `windows`, so that a test outside this crate can take it in
 //! with `#[path]`: `tests/fsx.rs` runs it on a drive over `MemFs` or the in-process SFTP server, and
-//! `apps/drivemount/tests/real_drive.rs` on a real drive over OpenSSH (M2-09).
+//! `apps/drivemount/tests/real_drive.rs` on a real drive over OpenSSH (M2-09), and
+//! `apps/drivemount/tests/ram_drive.rs` on RAM disks (M5-05, M5-09).
 
 #![allow(dead_code)]
 
@@ -85,10 +86,29 @@ pub fn compare(what: &str, got: &[u8], expected: &[u8], offset: u64, log: &[Stri
 /// what the file should hold and the last operations: it checks the file as another client would see
 /// it, and panics with [`compare`] if it differs.
 pub fn run(path: &Path, ops: u64, seed: u64, server: &mut dyn FnMut(&[u8], &[String])) -> Vec<u8> {
-    let mut random = Random(seed | 1);
-    let mut copy: Vec<u8> = Vec::new();
-    let mut log: Vec<String> = Vec::new();
     File::create(path).unwrap();
+    resume(path, Vec::new(), ops, seed, server)
+}
+
+/// Goes on with a file that a run left holding `copy`, as [`run`] does: a run in parts, with the
+/// drive unmounted and mounted again between them (M5-09). The file is first read whole and
+/// checked against `copy`. Each part needs a seed of its own, or it repeats the last.
+pub fn resume(
+    path: &Path,
+    mut copy: Vec<u8>,
+    ops: u64,
+    seed: u64,
+    server: &mut dyn FnMut(&[u8], &[String]),
+) -> Vec<u8> {
+    let mut random = Random(seed | 1);
+    let mut log: Vec<String> = vec!["the start, the file as the last part left it".to_owned()];
+    compare(
+        "the file at the start",
+        &std::fs::read(path).unwrap(),
+        &copy,
+        0,
+        &log,
+    );
     let mut file = open(path);
 
     for number in 0..ops {

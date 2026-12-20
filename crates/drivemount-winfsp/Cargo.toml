@@ -35,6 +35,7 @@ winfsp-sys = { workspace = true }
 winfsp = { workspace = true }
 
 [target.'cfg(windows)'.dev-dependencies]
+drivemount-ram = { workspace = true }
 drivemount-sftp = { workspace = true }
 drivemount-vfs = { workspace = true, features = ["testing"] }
 russh = { workspace = true }

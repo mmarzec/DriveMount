@@ -1503,6 +1503,7 @@ dependencies = [
 name = "drivemount-winfsp"
 version = "0.3.0"
 dependencies = [
+ "drivemount-ram",
  "drivemount-sftp",
  "drivemount-vfs",
  "drivemount-win",

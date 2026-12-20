@@ -14,6 +14,7 @@ use tracing::warn;
 use windows::Win32::Foundation::STATUS_OBJECT_NAME_COLLISION;
 use winfsp::FspError;
 use winfsp::host::{FileSystemHost, FileSystemParams, FineGuard, VolumeParams};
+use winfsp_sys::FSP_FSCTL_VOLUME_PARAMS;
 
 use crate::adapter::{Adapter, Deadline, Stack, close_left_open};
 use crate::open::OpenFiles;
@@ -246,7 +247,32 @@ fn volume_params(config: &VolumeConfig) -> VolumeParams {
     if config.network_drive {
         params.prefix(format!(r"\drivemount\{}", config.slug));
     }
-    params
+    with_volume_info_timeout(params, FILE_INFO_TIMEOUT_MS)
+}
+
+/// Windows keeps the volume's size and free space for `ms`. Without this it keeps them as long as
+/// file details, which for a RAM disk is for ever: Explorer, and the app's *Used* line, then saw the
+/// free space of the mount until it was unmounted (M5-09). A server's drive gets the same second it
+/// had through its file details.
+///
+/// The `winfsp` crate sets `VolumeInfoTimeout`, but neither the bit that makes WinFsp read it
+/// (`VolumeInfoTimeoutValid`) nor the parameters' `Version`, so all three are set here.
+/// The parameters' size, which tells WinFsp that the fields after the first version's are there.
+/// The crate leaves it at 0, which WinFsp reads as the first version, and it then ignores those
+/// fields: with only the bit set, the free space stayed as it was (M5-09).
+#[allow(clippy::cast_possible_truncation)]
+const VOLUME_PARAMS_VERSION: u16 = size_of::<FSP_FSCTL_VOLUME_PARAMS>() as u16;
+
+fn with_volume_info_timeout(params: VolumeParams, ms: u32) -> VolumeParams {
+    // SAFETY: `VolumeParams` is a struct of one field, an `FSP_FSCTL_VOLUME_PARAMS`, with no
+    // invariant of its own. `transmute` refuses types of different sizes, so that field is the
+    // whole of it, from its first byte. Both are plain data, `Copy` on the inside, with no `Drop`.
+    let mut raw: FSP_FSCTL_VOLUME_PARAMS = unsafe { std::mem::transmute(params) };
+    raw.Version = VOLUME_PARAMS_VERSION;
+    raw.set_VolumeInfoTimeoutValid(1);
+    raw.VolumeInfoTimeout = ms;
+    // SAFETY: as above, the other way.
+    unsafe { std::mem::transmute(raw) }
 }
 
 /// How long Windows keeps file details: a second for a server, which others change too (spec
@@ -311,6 +337,41 @@ mod tests {
         };
         assert_eq!(file_info_timeout(server), 1000);
         assert_eq!(file_info_timeout(Caching::Local), u32::MAX);
+    }
+
+    /// What WinFsp is given, read back from the parameters.
+    fn raw(config: &VolumeConfig) -> FSP_FSCTL_VOLUME_PARAMS {
+        // SAFETY: as in `with_volume_info_timeout`.
+        unsafe { std::mem::transmute(volume_params(config)) }
+    }
+
+    #[test]
+    fn every_drive_reads_its_free_space_again_after_a_second() {
+        for caching in [
+            Caching::Server {
+                ttl: Duration::from_secs(5),
+            },
+            Caching::Local,
+        ] {
+            let raw = raw(&VolumeConfig {
+                slug: "web".to_owned(),
+                label: "Web".to_owned(),
+                file_system_name: "DM-RAM".to_owned(),
+                op_timeout: Duration::from_secs(30),
+                caching,
+                network_drive: false,
+                threads: 0,
+                read_only: false,
+            });
+            assert_eq!(
+                usize::from(raw.Version),
+                size_of::<FSP_FSCTL_VOLUME_PARAMS>()
+            );
+            assert_eq!(raw.VolumeInfoTimeoutValid(), 1);
+            assert_eq!(raw.VolumeInfoTimeout, 1000);
+            assert_eq!(raw.FileInfoTimeout, file_info_timeout(caching));
+            assert_eq!(raw.SectorSize, SECTOR_SIZE, "the rest is as set");
+        }
     }
 
     #[test]
