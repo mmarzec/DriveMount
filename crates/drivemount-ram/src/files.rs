@@ -230,6 +230,37 @@ impl ImageFiles {
         }
         mover(&self.image(), &to.image())
     }
+
+    /// Deletes the image, a `.tmp` and a `.bad`, for a profile that is deleted (FR-PROF-07, spec
+    /// §6.5), and then the folder if it is the default one and nothing else is in it. A chosen
+    /// folder always stays. A file, or a folder, that is not there is not an error.
+    ///
+    /// # Errors
+    ///
+    /// The first file that could not be deleted. The others were still tried.
+    pub fn delete_all(&self) -> io::Result<()> {
+        let mut first = None;
+        for file in [self.image(), self.temporary(), self.bad()] {
+            match fs::remove_file(&file) {
+                Ok(()) => {}
+                Err(error) if error.kind() == ErrorKind::NotFound => {}
+                Err(error) => {
+                    first.get_or_insert(error);
+                }
+            }
+        }
+        if let Some(error) = first {
+            return Err(error);
+        }
+        // Only an empty folder goes; one that holds anything else keeps it.
+        if self.default_folder
+            && let Err(error) = fs::remove_dir(&self.folder)
+            && error.kind() != ErrorKind::NotFound
+        {
+            tracing::info!(folder = %self.folder.display(), %error, "the image folder stays");
+        }
+        Ok(())
+    }
 }
 
 /// Whether two paths name one folder as Windows sees them: case and a final separator aside.

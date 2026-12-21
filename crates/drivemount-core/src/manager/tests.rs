@@ -396,6 +396,9 @@ struct Ram {
     /// Each move asked for, as the old folder and the new one.
     moves: Mutex<Vec<(Option<PathBuf>, Option<PathBuf>)>>,
     moving_fails: Mutex<bool>,
+    /// The profiles whose images were deleted, in order.
+    deleted: Mutex<Vec<Uuid>>,
+    deleting_fails: Mutex<bool>,
 }
 
 impl Default for Ram {
@@ -405,6 +408,8 @@ impl Default for Ram {
             images: Mutex::new(HashMap::new()),
             moves: Mutex::new(Vec::new()),
             moving_fails: Mutex::new(false),
+            deleted: Mutex::new(Vec::new()),
+            deleting_fails: Mutex::new(false),
         }
     }
 }
@@ -427,6 +432,15 @@ impl RamDisks for Ram {
             return Err(io::Error::other("the new folder is full"));
         }
         self.moves.lock().unwrap().push((folder(old), folder(new)));
+        Ok(())
+    }
+
+    fn delete_images(&self, profile: &Profile) -> io::Result<()> {
+        if *self.deleting_fails.lock().unwrap() {
+            return Err(io::Error::other("the image is in use"));
+        }
+        self.deleted.lock().unwrap().push(profile.id);
+        self.images.lock().unwrap().remove(&profile.id);
         Ok(())
     }
 }
@@ -2978,6 +2992,56 @@ async fn a_secret_that_cannot_be_deleted_keeps_the_profile_so_it_can_be_tried_ag
 
     *world.secrets.deleting_fails.lock().unwrap() = false;
     world.manager.delete(id).await.unwrap();
+    assert!(ids(&world).is_empty());
+    assert!(world.secrets.inner.is_empty());
+}
+
+/// FR-PROF-07, spec §6.5: a RAM disk's image files go with its profile, whether it was mounted or
+/// not; the other profiles' stay.
+#[tokio::test]
+async fn deleting_a_ram_disk_deletes_its_images_too() {
+    let (scratch, stays) = (a_ram_disk("Scratch", 64), a_ram_disk("Stays", 64));
+    let (scratch_id, stays_id) = (scratch.id, stays.id);
+    let mut world = world(vec![scratch, stays]);
+    world.ram.images.lock().unwrap().insert(scratch_id, 100);
+    world.ram.images.lock().unwrap().insert(stays_id, 100);
+    world.mounted(scratch_id).await;
+
+    world.manager.delete(scratch_id).await.unwrap();
+
+    assert_eq!(world.mock.alive(), 0, "unmounted first");
+    assert_eq!(*world.ram.deleted.lock().unwrap(), [scratch_id]);
+    assert_eq!(
+        world.ram.images.lock().unwrap().keys().collect::<Vec<_>>(),
+        [&stays_id]
+    );
+    assert_eq!(ids(&world), [stays_id]);
+}
+
+/// An image file in use keeps the profile, and its secrets, so that Delete can be tried again
+/// rather than leave files that nothing names.
+#[tokio::test]
+async fn an_image_that_cannot_be_deleted_keeps_the_profile_so_it_can_be_tried_again() {
+    let disk = a_ram_disk("Scratch", 64);
+    let id = disk.id;
+    let world = world(vec![disk]);
+    world.secrets.put(id, SecretSlot::Password, "left over");
+    *world.ram.deleting_fails.lock().unwrap() = true;
+
+    let refused = world.manager.delete(id).await;
+
+    assert!(matches!(refused, Err(ProfileChangeError::DeletingImage(_))));
+    assert_eq!(
+        refused.unwrap_err().to_string(),
+        "the RAM disk's saved image could not be deleted: the image is in use"
+    );
+    assert_eq!(ids(&world), [id]);
+    assert!(world.secrets.get(id, SecretSlot::Password).is_some());
+    assert_eq!(world.state(id), MountState::Disconnected);
+
+    *world.ram.deleting_fails.lock().unwrap() = false;
+    world.manager.delete(id).await.unwrap();
+    assert_eq!(*world.ram.deleted.lock().unwrap(), [id]);
     assert!(ids(&world).is_empty());
     assert!(world.secrets.inner.is_empty());
 }

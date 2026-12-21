@@ -1492,15 +1492,24 @@ impl Inner {
                 match (is_ram, mounted) {
                     (false, true) => texts.invoke_delete_mounted_question(name),
                     (false, false) => texts.invoke_delete_question(name),
-                    (true, false) => texts.invoke_delete_ram_question(name),
-                    // Spec §7.4.4: what a disk that keeps nothing holds is lost.
-                    (true, true) => {
-                        let question = texts.invoke_delete_ram_mounted_question(name);
-                        if list.losing_contents(row.id).is_some() {
-                            let lost = texts.invoke_delete_contents_lost();
-                            format!("{question} {lost}").into()
+                    (true, _) => {
+                        let question = if mounted {
+                            texts.invoke_delete_ram_mounted_question(name)
                         } else {
-                            question
+                            texts.invoke_delete_ram_question(name)
+                        };
+                        // Spec §7.4.4: what a disk that keeps nothing holds is lost. One that
+                        // keeps an image loses that with the profile (FR-PROF-07).
+                        let more = if mounted && list.losing_contents(row.id).is_some() {
+                            Some(texts.invoke_delete_contents_lost())
+                        } else if list.last_saved(row.id).is_some() {
+                            Some(texts.invoke_delete_image_too())
+                        } else {
+                            None
+                        };
+                        match more {
+                            Some(more) => format!("{question} {more}").into(),
+                            None => question,
                         }
                     }
                 }

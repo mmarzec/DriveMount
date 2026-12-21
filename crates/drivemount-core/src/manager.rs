@@ -115,6 +115,17 @@ pub trait RamDisks: Send + Sync + 'static {
     ///
     /// The move failed, and the image is still where `old` keeps it.
     fn move_image(&self, old: &Profile, new: &Profile) -> io::Result<()>;
+
+    /// Deletes the image files of the RAM disk `profile` when it is deleted (FR-PROF-07, spec
+    /// §6.5): `<id>.dmram`, `.tmp` and `.bad` in its image folder, and the default folder if it is
+    /// then empty. Whatever mode it is in now, as it may have kept an image before. Nothing happens
+    /// for a profile that is not a RAM disk, or where there are no files. It blocks, as
+    /// [`image_used`](Self::image_used) does.
+    ///
+    /// # Errors
+    ///
+    /// A file could not be deleted. The others were still tried.
+    fn delete_images(&self, profile: &Profile) -> io::Result<()>;
 }
 
 /// A profile's state (spec §5.5).
@@ -197,6 +208,10 @@ pub enum ProfileChangeError {
     /// A secret that had to go could not be deleted. The file was not changed.
     #[error("the saved password could not be removed: {0}")]
     DeletingSecrets(#[source] io::Error),
+    /// A deleted RAM disk's image files could not all be deleted (FR-PROF-07). The profile and its
+    /// secrets stay, so this can be tried again.
+    #[error("the RAM disk's saved image could not be deleted: {0}")]
+    DeletingImage(#[source] io::Error),
     /// A RAM disk's image could not be moved to its new folder (FR-RAM-11). Nothing was changed,
     /// and the image is where it was.
     #[error("the RAM disk's image could not be moved to its new folder: {0}")]
@@ -551,8 +566,8 @@ impl MountManager {
         saved
     }
 
-    /// The Delete command: stops the profile using its drive, then deletes its secrets (FR-PROF-07)
-    /// and removes it from the file. Asking the user first is for the caller.
+    /// The Delete command: stops the profile using its drive, then deletes a RAM disk's image files
+    /// and its secrets (FR-PROF-07) and removes it from the file. Asking the user first is for the caller.
     ///
     /// # Errors
     /// See [`ProfileChangeError`]. A read-only file is noticed before anything is stopped. After any

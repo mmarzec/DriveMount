@@ -845,8 +845,10 @@ impl Inner {
                 Err(ProfileChangeError::MovingImage(_)) => {
                     dialog.message = texts.invoke_image_not_moved();
                 }
+                // Only Delete deletes an image.
                 Err(
                     ProfileChangeError::Save(_)
+                    | ProfileChangeError::DeletingImage(_)
                     | ProfileChangeError::Failed(_)
                     | ProfileChangeError::UnknownProfile,
                 ) => {

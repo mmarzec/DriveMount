@@ -366,6 +366,10 @@ export global Texts {
     public pure function delete-contents-lost() -> string {
         return @tr("Its contents will be lost.");
     }
+    // A RAM disk with a saved image loses it with the profile (FR-PROF-07, spec 6.5).
+    public pure function delete-image-too() -> string {
+        return @tr("Its saved image will be deleted.");
+    }
 
     // Unmounting RAM disks that keep nothing (FR-RAM-04, spec 7.4.4). `letters` is a list made with
     // list-and: "R:", "R: and S:", "R:, S: and T:".
