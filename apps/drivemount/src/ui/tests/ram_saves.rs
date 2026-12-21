@@ -270,3 +270,38 @@ fn a_time_on_another_day_has_its_date() {
         .as_str()
     );
 }
+
+/// FR-PROF-07, spec §7.4.4: deleting a disk that has an image says the image goes too, mounted or
+/// not; one with no image yet asks the plain question.
+#[test]
+fn deleting_a_disk_with_an_image_says_the_image_goes() {
+    let disk = kept_disk("Scratch");
+    let id = disk.id;
+    let fixture = Fixture::new(vec![disk]);
+    fixture.key(Key::DownArrow);
+    fixture.key(Key::Delete);
+    assert_eq!(question(&fixture), "Delete \"Scratch\"?", "no image yet");
+    fixture.press("Cancel");
+
+    // Read from the file at start.
+    fixture.ui.set_ram_last_saved(id, Some(saved_at().0));
+    fixture.key(Key::Delete);
+    assert_eq!(
+        question(&fixture),
+        "Delete \"Scratch\"? Its saved image will be deleted."
+    );
+    fixture.press("Cancel");
+
+    mounted(&fixture, id);
+    fixture
+        .ui
+        .set_ram_status(id, &status(None, Some(saved_at().0), None));
+    fixture.key(Key::Delete);
+    assert_eq!(
+        question(&fixture),
+        "Unmount and delete \"Scratch\"? Its saved image will be deleted.",
+        "holding data, but it is saved, not lost"
+    );
+    fixture.press("Delete");
+    assert_eq!(fixture.take_sent(), [UiCommand::Delete(id)]);
+}

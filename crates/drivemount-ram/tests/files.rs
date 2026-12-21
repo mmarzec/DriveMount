@@ -298,3 +298,76 @@ fn a_new_folder_takes_the_image_and_the_same_one_moves_nothing() {
     chosen.move_to(&default, mover).unwrap();
     assert_eq!(contents(&load(&default).unwrap().unwrap()), [6; 100]);
 }
+
+/// FR-PROF-07, spec §6.5: deleting the profile takes `<id>.dmram`, `.tmp` and `.bad`, and the
+/// default folder once it is empty; another disk's files and a chosen folder stay.
+#[test]
+fn deleting_takes_every_file_of_the_disk_and_an_empty_default_folder() {
+    let root = tempfile::tempdir().unwrap();
+    let put_all = |files: &ImageFiles| {
+        files
+            .save(&disk(1, 100).snapshot(), meta(1), |_| {})
+            .unwrap();
+        fs::write(files.temporary(), b"left by a crash").unwrap();
+        fs::write(files.bad(), b"set aside").unwrap();
+    };
+    let gone = |files: &ImageFiles| {
+        !files.image().exists() && !files.temporary().exists() && !files.bad().exists()
+    };
+
+    let default = ImageFiles::new(root.path().join("ramdisks").join("id"), true, "id");
+    default.delete_all().unwrap();
+    assert!(!default.folder().exists(), "nothing there is no error");
+    put_all(&default);
+    default.delete_all().unwrap();
+    assert!(gone(&default));
+    assert!(!default.folder().exists(), "the empty default folder goes");
+    assert!(root.path().join("ramdisks").is_dir(), "only the disk's own");
+
+    // The default folder keeps what is not the disk's.
+    put_all(&default);
+    let notes = default.folder().join("notes.txt");
+    fs::write(&notes, b"mine").unwrap();
+    default.delete_all().unwrap();
+    assert!(gone(&default));
+    assert!(notes.is_file());
+
+    // A chosen folder stays, with another disk's image.
+    let chosen = ImageFiles::new(root.path().join("chosen"), false, "id");
+    fs::create_dir(chosen.folder()).unwrap();
+    let other = ImageFiles::new(chosen.folder().to_owned(), false, "other");
+    put_all(&chosen);
+    put_all(&other);
+    chosen.delete_all().unwrap();
+    assert!(gone(&chosen));
+    assert!(other.image().is_file() && other.temporary().is_file() && other.bad().is_file());
+    other.delete_all().unwrap();
+    assert!(chosen.folder().is_dir(), "a chosen folder is never deleted");
+
+    // One missing is not an error either: a USB disk that is not plugged in.
+    ImageFiles::new(root.path().join("usb"), false, "id")
+        .delete_all()
+        .unwrap();
+}
+
+/// A file that cannot be deleted is the error, the others go all the same, and the folder stays.
+#[test]
+fn a_file_that_cannot_be_deleted_is_reported_and_the_others_still_go() {
+    let root = tempfile::tempdir().unwrap();
+    let files = ImageFiles::new(root.path().join("ramdisks").join("id"), true, "id");
+    files
+        .save(&disk(1, 100).snapshot(), meta(1), |_| {})
+        .unwrap();
+    fs::write(files.bad(), b"set aside").unwrap();
+    // A folder where the `.tmp` would be, which `remove_file` refuses on every platform.
+    fs::create_dir(files.temporary()).unwrap();
+
+    assert!(files.delete_all().is_err());
+    assert!(!files.image().exists());
+    assert!(!files.bad().exists());
+    assert!(files.folder().is_dir());
+
+    fs::remove_dir(files.temporary()).unwrap();
+    files.delete_all().unwrap();
+    assert!(!files.folder().exists(), "and it can be tried again");
+}

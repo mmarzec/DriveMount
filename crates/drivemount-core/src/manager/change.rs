@@ -151,6 +151,13 @@ pub(super) fn delete(shared: &Shared, id: Uuid) -> Result<(), ProfileChangeError
     if let Some(reason) = store.read_only() {
         return Err(ProfileChangeError::ReadOnly(reason.clone()));
     }
+    // The images first: a file that is in use is the likelier failure, and it then costs nothing.
+    if let Some(profile) = store.config().profiles.iter().find(|p| p.id == id) {
+        shared
+            .ram
+            .delete_images(profile)
+            .map_err(ProfileChangeError::DeletingImage)?;
+    }
     shared
         .secrets
         .delete_all(id)

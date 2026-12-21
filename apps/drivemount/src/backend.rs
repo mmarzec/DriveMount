@@ -313,6 +313,21 @@ mod windows {
             tracing::info!(id = %new.id, from = %from.folder().display(), to = %to.folder().display(), "moved the RAM disk's image");
             Ok(())
         }
+
+        /// In the folder the profile names, whatever its mode: one switched to *None* may have
+        /// kept an image before (FR-PROF-07).
+        fn delete_images(&self, profile: &Profile) -> io::Result<()> {
+            let Protocol::Ram(ram) = &profile.protocol else {
+                return Ok(());
+            };
+            let Some(folder) = ram.image_dir_or_default(profile.id) else {
+                return Ok(());
+            };
+            let files = ImageFiles::new(folder, ram.image_dir.is_none(), profile.id);
+            files.delete_all()?;
+            tracing::info!(id = %profile.id, folder = %files.folder().display(), "deleted the RAM disk's image files");
+            Ok(())
+        }
     }
 
     /// Makes SFTP and NFS drives through WinFsp, and SMB drives through Windows.
@@ -1072,7 +1087,7 @@ mod ram_tests {
     use std::fs;
 
     use drivemount_core::manager::RamDisks;
-    use drivemount_core::profile::{Persistence, Profile, Protocol, RamProfile};
+    use drivemount_core::profile::{NfsProfile, Persistence, Profile, Protocol, RamProfile};
 
     use super::SystemRamDisks;
 
@@ -1105,5 +1120,40 @@ mod ram_tests {
         SystemRamDisks.move_image(&old, &new).unwrap();
         assert!(!here.path().join(&name).exists());
         assert_eq!(fs::read(there.path().join(&name)).unwrap(), b"image");
+    }
+
+    /// FR-PROF-07: deleting the profile takes `<id>.dmram*`, also of a disk now in mode *None*,
+    /// and leaves the chosen folder and what else is in it; a profile that is not a RAM disk
+    /// touches nothing.
+    #[test]
+    fn deleting_a_ram_disk_takes_its_image_files_in_any_mode() {
+        let here = tempfile::tempdir().unwrap();
+        let mut disk = kept_in(here.path());
+        let other = here.path().join("other.dmram");
+        fs::write(&other, b"another disk").unwrap();
+        let mine = ["dmram", "dmram.tmp", "dmram.bad"]
+            .map(|end| here.path().join(format!("{}.{end}", disk.id)));
+        let put = || {
+            for file in &mine {
+                fs::write(file, b"image").unwrap();
+            }
+        };
+
+        put();
+        let mut server = disk.clone();
+        server.protocol = Protocol::Nfs(NfsProfile::new("nas", "/export"));
+        SystemRamDisks.delete_images(&server).unwrap();
+        assert!(mine.iter().all(|file| file.exists()), "not a RAM disk");
+
+        SystemRamDisks.delete_images(&disk).unwrap();
+        assert!(mine.iter().all(|file| !file.exists()));
+        assert!(other.exists() && here.path().is_dir());
+
+        put();
+        if let Protocol::Ram(ram) = &mut disk.protocol {
+            ram.persistence = Persistence::None;
+        }
+        SystemRamDisks.delete_images(&disk).unwrap();
+        assert!(mine.iter().all(|file| !file.exists()), "mode None too");
     }
 }

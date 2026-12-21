@@ -84,6 +84,10 @@ impl RamDisks for NoRam {
     fn move_image(&self, _: &Profile, _: &Profile) -> io::Result<()> {
         Ok(())
     }
+
+    fn delete_images(&self, _: &Profile) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 struct NoPrompts;

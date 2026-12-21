@@ -2,6 +2,18 @@
 
 Notes for the next session: decisions, open issues and anything half-done. Newest first.
 
+## 2026-12-21: RAM disk images go with their profile (FR-PROF-07, §6.5)
+
+**Status: done on branch `claude/project-thread-a1jehd` (not pushed), on top of the Linux CI fix (`ea409f6`). Not run on Windows: the Windows-only parts (`SystemRamDisks`, the window) were written and reviewed in a Linux container, where they do not compile, so CI or a Windows run has the last word.** On Linux, `fmt`, `clippy --workspace --all-targets -D warnings` and the tests of `drivemount-ram` and `drivemount-core` pass. This closes the gap M5-08 named.
+
+- **`ImageFiles::delete_all`** (`drivemount-ram/src/files.rs`): removes `<id>.dmram`, `.dmram.tmp` and `.dmram.bad`; a file that is not there is no error, and one that cannot go is reported after the others were tried. Then the default folder goes if it is empty (`remove_dir`, so anything else in it keeps it); a chosen folder never goes. M6 adds `<id>.dmlog` here.
+- **`RamDisks::delete_images`** (new trait method; the real one in `backend.rs`): in the profile's folder **whatever its mode**, as a disk switched to *None* may have kept an image before. Not a RAM disk, or no `LOCALAPPDATA` for the default folder: nothing happens.
+- **Delete** (`manager/change.rs`): after the unmount (without saving, as before), images first, then secrets, then the file. An image that cannot be deleted (in use, no permission) is the new `ProfileChangeError::DeletingImage`, and the profile and its secrets stay so Delete can be tried again; the window shows "The connection could not be deleted: the RAM disk's saved image could not be deleted: …". A chosen folder on a USB disk that is not plugged in is not an error, and the files there stay.
+- **The question** (spec §7.4.4): "Delete "Scratch"? Its saved image will be deleted." (or "Unmount and delete…") when the window knows a *Last saved* time, i.e. the image was read at start or the disk saved since. A disk whose image is damaged has no such time, so it gets the plain question; its files go all the same.
+- **Not done:** deleting an *unreadable* profile entry deletes no images: it has no model, so no folder. Its default folder could be found by id alone; left, as no case needs it yet.
+- **Tests added:** `drivemount-ram` `tests/files.rs` 2; manager 2; `backend.rs` `ram_tests` 1 (Windows); UI `tests/ram_saves.rs` 1 (Windows).
+- **Next:** H-15, then M5-10.
+
 ## 2026-12-20: M5-09 RAM disk tests and speed
 
 **Status: done; M5-09 ticked, committed on `main` (not pushed). CI not run: the new CI step and the RAM winfsp-tests have only run here. H-15 is still to do.** `fmt`, `clippy --workspace --all-targets -D warnings`, `cargo deny`, the SPDX check and `cargo test --workspace` (1,527 passed, 231 ignored: the new drive tests) pass. All 12 RAM drive tests but the 100,000-file one ran again after both fixes, and pass.
