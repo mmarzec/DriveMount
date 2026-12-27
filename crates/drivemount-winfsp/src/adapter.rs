@@ -25,7 +25,9 @@ use windows::Win32::Foundation::{
     STATUS_OBJECT_NAME_COLLISION, STATUS_OBJECT_NAME_INVALID, STATUS_OBJECT_NAME_NOT_FOUND,
     STATUS_OBJECT_PATH_NOT_FOUND,
 };
-use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_READONLY;
+use windows::Win32::Storage::FileSystem::{
+    FILE_APPEND_DATA, FILE_ATTRIBUTE_READONLY, FILE_WRITE_DATA,
+};
 use winfsp::constants::FspCleanupFlags;
 use winfsp::filesystem::{
     DirBuffer, DirInfo, DirMarker, FileInfo, FileSecurity, FileSystemContext,
@@ -73,6 +75,9 @@ const FILES_CLOSED_AT_A_TIME: usize = 16;
 /// Set in `file_attributes` of `SetBasicInfo` to leave them as they are.
 const ATTRIBUTES_UNCHANGED: u32 = u32::MAX;
 
+/// The rights that let a program write to a file.
+const WRITE_ACCESS: FILE_ACCESS_RIGHTS = FILE_WRITE_DATA.0 | FILE_APPEND_DATA.0;
+
 fn status(status: NTSTATUS) -> FspError {
     status.into()
 }
@@ -87,6 +92,8 @@ pub(crate) struct OpenFile {
     /// [`OpenFiles::moved`], which keeps it under the right key.
     pub(crate) path: Mutex<RemotePath>,
     is_dir: bool,
+    /// The program may write to it, whether or not it has yet.
+    may_write: bool,
     /// The handle for reads and its read-ahead state. Reads take turns anyway.
     reader: tokio::sync::Mutex<Option<ReadAhead<Stack>>>,
     /// Something changed this file, so what `reader` fetched before now must not be returned. Taken
@@ -118,6 +125,7 @@ impl OpenFile {
         Arc::new(Self {
             path: Mutex::new(RemotePath::new(path).unwrap_or_else(|_| RemotePath::root())),
             is_dir: false,
+            may_write: true,
             reader: tokio::sync::Mutex::new(None),
             stale: AtomicBool::new(false),
             writer: RwLock::new(None),
@@ -288,12 +296,14 @@ impl Adapter {
         &self,
         path: RemotePath,
         is_dir: bool,
+        granted_access: FILE_ACCESS_RIGHTS,
         writer: Option<RemoteHandle>,
         told: Option<Attr>,
     ) -> Arc<OpenFile> {
         let file = Arc::new(OpenFile {
             path: Mutex::new(path),
             is_dir,
+            may_write: !is_dir && granted_access & WRITE_ACCESS != 0,
             reader: tokio::sync::Mutex::new(None),
             stale: AtomicBool::new(false),
             writer: RwLock::new(writer),
@@ -438,14 +448,37 @@ impl Adapter {
         self.fs.stat(&file.path()).await
     }
 
+    /// Opens the handles for writes that programs may still ask for at `path`, before the file
+    /// becomes read-only: a server, and `RamFs`, refuse to open one after that, while on Windows a
+    /// file open for writing stays writable. One that cannot be opened now could not have been
+    /// written through either, which its own program hears from its first write.
+    async fn open_writers(&self, path: &RemotePath) {
+        let waiting: Vec<Arc<OpenFile>> = self
+            .open_files()
+            .at(path)
+            .iter()
+            .filter(|file| file.may_write)
+            .cloned()
+            .collect();
+        for file in waiting {
+            if let Err(error) = self.writer(&file).await {
+                debug!(%error, path = %path.as_str(), "not open for writing before it becomes read-only");
+            }
+        }
+    }
+
     /// Changes an open file's attributes through its handle if it has one, as that also works on a
-    /// file that became read-only since. No handle is opened just for this.
+    /// file that became read-only since. No handle is opened just for this, but for a file about to
+    /// become read-only ([`open_writers`](Self::open_writers)).
     ///
     /// Writes on their way to the file go first, through whichever handle, so that a size set
     /// afterwards is not undone by a write that arrives later.
     async fn set_attr_of(&self, file: &Arc<OpenFile>, changes: AttrChanges) -> FsResult<Attr> {
         let path = file.path();
         self.settle_path(&path, None).await;
+        if changes.read_only == Some(true) {
+            self.open_writers(&path).await;
+        }
         let attr = if let Some(writer) = file.writer.read().await.as_ref() {
             self.fs.set_attr(AttrTarget::Handle(writer), changes).await
         } else {
@@ -767,7 +800,7 @@ impl FileSystemContext for Adapter {
         &self,
         file_name: &U16CStr,
         _create_options: u32,
-        _granted_access: FILE_ACCESS_RIGHTS,
+        granted_access: FILE_ACCESS_RIGHTS,
         file_info: &mut OpenFileInfo,
     ) -> winfsp::Result<Arc<OpenFile>> {
         let components = paths::components(file_name)?;
@@ -775,14 +808,14 @@ impl FileSystemContext for Adapter {
         *file_info.as_mut() = attrs::file_info(&found.attr, &found.path);
         // The name as it is on the server, whatever case was asked for.
         file_info.set_normalized_name(&paths::windows_path(&found.path), None);
-        Ok(self.track(found.path, found.attr.is_dir(), None, None))
+        Ok(self.track(found.path, found.attr.is_dir(), granted_access, None, None))
     }
 
     fn create(
         &self,
         file_name: &U16CStr,
         create_options: u32,
-        _granted_access: FILE_ACCESS_RIGHTS,
+        granted_access: FILE_ACCESS_RIGHTS,
         file_attributes: FILE_FLAGS_AND_ATTRIBUTES,
         _security_descriptor: Option<&[c_void]>,
         _allocation_size: u64,
@@ -819,7 +852,7 @@ impl FileSystemContext for Adapter {
 
         *file_info.as_mut() = attrs::file_info(&attr, &path);
         file_info.set_normalized_name(&paths::windows_path(&path), None);
-        Ok(self.track(path, is_dir, writer, Some(attr)))
+        Ok(self.track(path, is_dir, granted_access, writer, Some(attr)))
     }
 
     fn overwrite(
@@ -841,6 +874,11 @@ impl FileSystemContext for Adapter {
         };
         let path = context.path();
         let attr = self.run("overwrite", async {
+            // The program goes on to write what the file will hold, which needs a handle from before
+            // the file is read-only. If there can be none, the old contents stay.
+            if read_only && context.may_write {
+                drop(self.writer(context).await.map_err(fail)?);
+            }
             self.set_attr_of(context, changes).await.map_err(fail)
         });
         self.contents_changed(&path, context);

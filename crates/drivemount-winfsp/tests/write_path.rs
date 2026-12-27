@@ -642,6 +642,52 @@ fn creating_over_a_file_can_make_it_read_only() {
 }
 
 #[test]
+fn what_is_written_after_creating_over_a_file_as_read_only_arrives() {
+    let drive = Drive::new();
+    drive.put("/file", b"before");
+    let mut file = create_always(&drive.path("file"), FILE_ATTRIBUTE_READONLY.0).unwrap();
+    file.write_all(b"after").unwrap();
+    file.sync_all().unwrap();
+    drop(file);
+    assert_eq!(drive.get("/file"), b"after");
+    assert!(drive.attr("/file").unwrap().is_read_only());
+}
+
+#[test]
+fn creating_over_a_file_as_read_only_keeps_it_if_it_cannot_be_written() {
+    let drive = Drive::new();
+    drive.put("/file", b"before");
+    drive.probe.fail(Op::Open, FsError::PermissionDenied);
+    assert_eq!(
+        code(create_always(
+            &drive.path("file"),
+            FILE_ATTRIBUTE_READONLY.0
+        )),
+        ERROR_ACCESS_DENIED
+    );
+    drive.probe.heal(Op::Open);
+    assert_eq!(drive.get("/file"), b"before");
+    assert!(!drive.attr("/file").unwrap().is_read_only());
+}
+
+#[test]
+fn a_file_open_for_writing_stays_writable_when_it_becomes_read_only() {
+    let drive = Drive::new();
+    drive.put("/file", b"before");
+    let mut file = OpenOptions::new()
+        .write(true)
+        .open(drive.path("file"))
+        .unwrap();
+    // Through another handle, before the first write through this one.
+    set_attributes(&drive.path("file"), FILE_ATTRIBUTE_READONLY.0).unwrap();
+    file.write_all(b"AFT").unwrap();
+    file.sync_all().unwrap();
+    drop(file);
+    assert_eq!(drive.get("/file"), b"AFTore");
+    assert!(drive.attr("/file").unwrap().is_read_only());
+}
+
+#[test]
 fn creating_over_a_read_only_file_is_refused() {
     let drive = Drive::new();
     drive.put_read_only("/file", b"before");
@@ -1664,6 +1710,23 @@ fn copying_onto_the_drive_keeps_contents_time_and_attributes() {
     assert!(drive.attr("/copy2").unwrap().is_read_only());
     assert!(drive.get("/copy2") == data);
     set_attributes(&source, FILE_ATTRIBUTE_NORMAL.0).unwrap();
+}
+
+#[test]
+fn copying_a_read_only_file_over_another_replaces_it() {
+    let drive = Drive::new();
+    let local = LocalDir::new("copy-read-only-over");
+    let source = local.file("source");
+    let data = pattern(3 << 20, 9);
+    fs::write(&source, &data).unwrap();
+    set_attributes(&source, FILE_ATTRIBUTE_READONLY.0).unwrap();
+    drive.put("/copy", b"before");
+
+    let copied = copy(&source, &drive.path("copy"), false);
+    set_attributes(&source, FILE_ATTRIBUTE_NORMAL.0).unwrap();
+    copied.unwrap();
+    assert!(drive.get("/copy") == data);
+    assert!(drive.attr("/copy").unwrap().is_read_only());
 }
 
 #[test]
