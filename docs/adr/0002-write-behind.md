@@ -47,6 +47,8 @@ The 4 h soak lost a copy's last write and two deletes across sleeps. Each was to
 - **A removal at `Cleanup` that the connection fails** goes again once it is back, and "not found" then counts as done. Lookups and listings wait for such removals (`owed::Removals`), so the file never shows again, and nothing can be created under its name meanwhile.
 - **Stopping the drive** ends what still waits; it goes to the log at Warn. So does anything still owed if the app ends.
 
+For NFS, acknowledged is not yet on the server's disk: the COMMIT that a close owes is finished after the outage too, by `NfsFs` itself (spec §5.10, 2026-12-27).
+
 This replaces "nothing is unacknowledged once `CloseHandle` returns" by "unless the connection is away", and "an error comes one call late" holds only for the server's own failures: an outage now only delays the work.
 
 ## Alternatives considered

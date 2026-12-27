@@ -2,6 +2,21 @@
 
 Notes for the next session: decisions, open issues and anything half-done. Newest first.
 
+## 2026-12-27: Data loss found by a code review
+
+**Status: done, committed on `main` (not pushed).** `fmt`, `clippy --workspace --all-targets -D warnings`, the SPDX check and `cargo test --workspace` (1,552 passed, 232 ignored) pass. Also run here: the NFS tests against knfsd (`nfsfs`, `connector`, `nfs_drive` with 5,000 fsx operations), winfsp-tests on all four drives, and the RAM drive tests but the rate test, both memory tests, fsx 100,000 and the two image refusals. CI not run. **`cargo deny` fails** on an advisory new since M5-09, RUSTSEC-2026-0724 in `zbus` 5.19.0: it comes with Slint's Linux accessibility, so it is not in the Windows build, but CI will stop on it.
+
+- **Copying a read-only file over an existing one lost both** (all drive types). `Overwrite` emptied the file and made it read-only, and the first `Write` then opened it for writing, which was refused; `CopyFileEx` deletes the target after that. On a RAM disk, writing, setting read-only and closing lost the write without any error. Now the handles for writes are opened before the bit is set (`Adapter::open_writers`, spec §5.8). Tests: `write_path.rs`, and `local_drive.rs` (new: `RamFs` under a drive).
+- **NFS: what a file had written was lost or mixed up by an outage with a server restart** (spec §5.10). Each is a test in `drivemount-nfs/tests/restart.rs` (new), against a fake server that loses what was not committed:
+  - `NfsConnector` held its `NfsFs` weakly and `SessionFs` lets go of a lost session's, so an outage dropped it with all it kept; the next flush said it worked. `a_copy_runs_across_a_server_restart` did not see it, as the test itself held the file system. It no longer does.
+  - A resend that broke off, or whose caller gave up, was taken for a whole one.
+  - A close during an outage never sent its COMMIT.
+  - A file cut short grew back, and an older write could land on a newer one.
+- **RAM disk saves missed what was in Windows' cache for open files** (up to about 50 s of writes; zeros or old contents in the image), and stopping the drive lost it. Saves and `Volume::stop` now flush the drive through its root folder (spec §5.11).
+- **Not changed:** a new `NfsFs` after a stale root (the export was made again) still loses what the old one kept, now with a warning in the log. After a reconnect, an SFTP file that became read-only while open cannot be opened again for writing.
+- **The `drivemount-win` unit tests crash now and then** (0xc0000005 in `wpnapps.dll_unloaded`, 5 of 60 runs without these changes): something of Windows' notifications still runs after its library was unloaded. Not looked into; the app may be able to do it too. `a_share_on_a_name_that_does_not_resolve_is_bad_netpath` also got error 64 instead of 53 once in those runs.
+- **Found by the same review, not fixed:** `OUR_CRATES` in `logging.rs` leaves out `drivemount_ram` and `drivemount_win`, so their Info lines never reach the log; `RamFs` never changes a folder's modified time; running out of memory in `RamFs` ends the app; small appends to a RAM file copy its last page each time; `§` is garbled in four comments of `connector/auth.rs`.
+
 ## 2026-12-21: RAM disk images go with their profile (FR-PROF-07, §6.5)
 
 **Status: done on branch `claude/project-thread-a1jehd` (not pushed), on top of the Linux CI fix (`ea409f6`). Not run on Windows: the Windows-only parts (`SystemRamDisks`, the window) were written and reviewed in a Linux container, where they do not compile, so CI or a Windows run has the last word.** On Linux, `fmt`, `clippy --workspace --all-targets -D warnings` and the tests of `drivemount-ram` and `drivemount-core` pass. This closes the gap M5-08 named.
@@ -485,7 +500,7 @@ Notes for the next session: decisions, open issues and anything half-done. Newes
 
 ## 2026-11-13: M2-12 User guide
 
-**Status: done, not committed.** [USER_GUIDE.md](USER_GUIDE.md): installing, adding a connection, ways to log in, server keys, mounting, the tray, settings, keys, troubleshooting, data locations, licence and the WinFsp attribution (NFR-LIC-02, §11). README links it.
+**Status: done, committed on `main` (not pushed).** [USER_GUIDE.md](USER_GUIDE.md): installing, adding a connection, ways to log in, server keys, mounting, the tray, settings, keys, troubleshooting, data locations, licence and the WinFsp attribution (NFR-LIC-02, §11). README links it.
 
 - **Reviewed against the UI and the catalogue:** every v1 code of spec §7.8 (17; the M3/M4 ones left out) has an entry, by its shown text from `ui/texts.slint` with the code in brackets. Every label the guide puts in bold is a string of `ui/*.slint`, apart from the guide's own headings and the installer's *Remove my settings*.
 - **The code differs from spec §7.8 in one place:** E-KEY-FORMAT's hint is "Convert a PuTTY key to OpenSSH format with PuTTYgen." in `texts.slint`; the spec says only "PuTTY conversion hint". The guide follows the code.
