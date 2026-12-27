@@ -17,7 +17,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::process::Command;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use drivemount_nfs::{Identity, NfsConnector, NfsOptions, NfsProfile};
@@ -186,7 +186,7 @@ fn in_container(script: &str) {
 async fn reconnect_forever(
     connector: Arc<NfsConnector>,
     sessions: Arc<SessionFs>,
-    first: Arc<dyn RemoteFs>,
+    first: Weak<dyn RemoteFs>,
 ) -> (usize, bool) {
     let mut reconnects = 0;
     let mut same = true;
@@ -200,7 +200,7 @@ async fn reconnect_forever(
         loop {
             match connector.connect(&NoPrompts).await {
                 Ok(fs) => {
-                    same &= Arc::ptr_eq(&fs, &first);
+                    same &= Weak::ptr_eq(&Arc::downgrade(&fs), &first);
                     reconnects += 1;
                     sessions.replace(fs);
                     break;
@@ -234,12 +234,14 @@ async fn a_copy_runs_across_a_server_restart() {
     );
 
     let connector = Arc::new(connector(profile(SECURE)));
-    let first = connector.connect(&NoPrompts).await.unwrap();
-    let sessions = Arc::new(SessionFs::new(Arc::clone(&first)));
+    let fs = connector.connect(&NoPrompts).await.unwrap();
+    // Not kept here: a drive holds it only through its session and connector.
+    let first = Arc::downgrade(&fs);
+    let sessions = Arc::new(SessionFs::new(fs));
     let reconnecting = tokio::spawn(reconnect_forever(
         Arc::clone(&connector),
         Arc::clone(&sessions),
-        Arc::clone(&first),
+        first,
     ));
 
     let name = unique("restart");

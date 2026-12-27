@@ -20,7 +20,7 @@
 
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -35,7 +35,7 @@ use tokio::net::{TcpSocket, TcpStream};
 use tokio::time::timeout;
 use tracing::{debug, info};
 
-use crate::fs::{NfsFs, NfsOptions};
+use crate::fs::{NfsFs, NfsOptions, finish_closes};
 use crate::handles::{FileHandle, HandleError};
 use crate::pool::{Dialer, Identity, Pool, Stream};
 
@@ -71,8 +71,9 @@ pub struct NfsConnector {
     connections: usize,
     /// Where NFS connections go, shared with the dialer of the file system handed out.
     target: Arc<Target>,
-    /// The file system handed out last, for reconnects and probes. The drive holds it.
-    current: Mutex<Weak<NfsFs>>,
+    /// The file system handed out last, for reconnects and probes. Kept here, as the drive lets go
+    /// of it while the connection is away, and with it would go what the server has not committed.
+    current: Mutex<Option<Arc<NfsFs>>>,
 }
 
 /// The NFS service's address, which a reconnect may change, and how the last dial failed.
@@ -187,7 +188,7 @@ impl NfsConnector {
                 reserved,
                 last_error: Mutex::new(None),
             }),
-            current: Mutex::new(Weak::new()),
+            current: Mutex::new(None),
         }
     }
 
@@ -195,7 +196,7 @@ impl NfsConnector {
         self.current
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .upgrade()
+            .clone()
     }
 
     fn host(&self) -> String {
@@ -388,6 +389,7 @@ impl Connector for NfsConnector {
             match fs.reconnect().await {
                 Ok(()) => {
                     info!("NFS server back; open files carry on");
+                    fs.retry_closes();
                     return Ok(fs);
                 }
                 Err(HandleError::Stale) => {
@@ -403,7 +405,8 @@ impl Connector for NfsConnector {
             .await
             .map_err(|error| self.fs_error(error, nfs_port))?;
         let fs = Arc::new(fs);
-        *self.current.lock().unwrap_or_else(PoisonError::into_inner) = Arc::downgrade(&fs);
+        *self.current.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(&fs));
+        tokio::spawn(finish_closes(Arc::downgrade(&fs)));
         Ok(fs)
     }
 

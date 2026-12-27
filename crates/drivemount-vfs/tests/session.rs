@@ -26,6 +26,7 @@ struct Conn {
     dead: AtomicBool,
     opens: AtomicUsize,
     closes: AtomicUsize,
+    closes_later: AtomicUsize,
     calls: AtomicUsize,
     /// Kills the connection once a call has reached the server, so that it acted and then failed.
     die_after_acting: AtomicBool,
@@ -38,6 +39,7 @@ impl Conn {
             dead: AtomicBool::new(false),
             opens: AtomicUsize::new(0),
             closes: AtomicUsize::new(0),
+            closes_later: AtomicUsize::new(0),
             calls: AtomicUsize::new(0),
             die_after_acting: AtomicBool::new(false),
         })
@@ -110,6 +112,9 @@ impl RemoteFs for Conn {
         self.check()?;
         self.closes.fetch_add(1, Ordering::SeqCst);
         self.after(self.server.close(handle).await)
+    }
+    fn close_later(&self, _: RemoteHandle) {
+        self.closes_later.fetch_add(1, Ordering::SeqCst);
     }
     async fn set_attr(&self, target: AttrTarget<'_>, changes: AttrChanges) -> FsResult<Attr> {
         self.check()?;
@@ -470,6 +475,29 @@ async fn closing_a_handle_of_a_session_that_has_gone_asks_nobody() {
     sessions.close(other).await.unwrap();
     assert_eq!(second.closes.load(Ordering::SeqCst), 1);
     assert_eq!(first.closes.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn a_file_system_that_may_come_back_hears_of_a_close_while_down() {
+    let (_server, first, sessions) = setup().await;
+    let open = async || {
+        sessions
+            .open(&path("/a.txt"), OpenMode::read())
+            .await
+            .unwrap()
+    };
+    let (while_down, while_up) = (open().await, open().await);
+    first.kill();
+    sessions.mark_lost(1, "gone");
+    assert_eq!(sessions.close(while_down).await, Ok(()));
+    assert_eq!(first.closes_later.load(Ordering::SeqCst), 1);
+
+    // Once it is back, a close goes to the server as ever.
+    first.revive();
+    sessions.replace(Arc::clone(&first) as Arc<dyn RemoteFs>);
+    sessions.close(while_up).await.unwrap();
+    assert_eq!(first.closes_later.load(Ordering::SeqCst), 1);
+    assert_eq!(first.closes.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]

@@ -13,8 +13,9 @@
 //!   file its owner opened. The access asked for is enforced here.
 //! - **Writes are `UNSTABLE`**, and [`flush`](RemoteFs::flush) and [`close`](RemoteFs::close)
 //!   send COMMIT. If the server's write verifier changed in between, it restarted and may have
-//!   lost what was written since the last COMMIT. That is reported as an error by the flush or close
-//!   that finds out; the data is not kept here to be sent again.
+//!   lost what was written since the last COMMIT, which is kept here until then and sent again
+//!   ([`Kept`]). A close that the connection fails is finished once the server answers again
+//!   ([`finish_closes`]).
 //! - **RENAME always replaces**, so a rename that must not replace looks the target up first. The
 //!   two calls are not atomic: a file another client creates at the target in between is replaced.
 //! - **New files and directories get mode 644 and 755**: the server applies no umask of its own,
@@ -32,10 +33,10 @@
 //! second would then fail with `NFS3ERR_EXIST` or `NFS3ERR_NOENT` (spike M4-01 §8). They give
 //! `ConnectionLost`, which `SessionFs` does not repeat either: the caller has to look.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
@@ -53,7 +54,9 @@ use nfs3_types::nfs3::{
     nfstime3, sattr3, set_atime, set_mtime, stable_how, writeverf3,
 };
 use nfs3_types::xdr_codec::Opaque;
-use tracing::{debug, warn};
+use tokio::sync::{Notify, RwLock};
+use tokio::time::timeout;
+use tracing::{debug, info, warn};
 
 use crate::handles::{FileHandle, HandleCache, HandleError, Lookup, root_stale};
 use crate::pool::{Dialer, Identity, Pool, Retry};
@@ -75,6 +78,8 @@ const MAX_LINKS: usize = 8;
 const COMMIT_EVERY: u64 = 32 * 1024 * 1024;
 /// How many times one COMMIT sends everything again after finding that the server restarted.
 const RESENDS: usize = 3;
+/// How long to wait before trying again to finish closes that the connection failed.
+const CLOSE_AGAIN_AFTER: Duration = Duration::from_secs(5);
 
 /// Modes of new files and directories: 666 and 777 less a umask of 022.
 const FILE_MODE: u32 = 0o644;
@@ -107,21 +112,52 @@ pub struct NfsFs {
     pool: Pool,
     handles: HandleCache,
     export: String,
-    files: Mutex<HashMap<u64, Arc<OpenFile>>>,
+    files: Mutex<Files>,
+    /// Wakes [`finish_closes`].
+    closes_owed: Arc<Notify>,
     next_id: AtomicU64,
     capabilities: Capabilities,
     dir_chunk: u32,
 }
 
+/// The files, by handle.
+#[derive(Default)]
+struct Files {
+    open: HashMap<u64, Arc<OpenFile>>,
+    /// Closed ones whose last COMMIT the connection failed.
+    closing: HashMap<u64, Arc<OpenFile>>,
+}
+
+impl Files {
+    /// What is kept of the file `fh`, if a handle of it is known here.
+    fn kept(&self, fh: &nfs_fh3) -> Option<Arc<Kept>> {
+        self.open
+            .values()
+            .chain(self.closing.values())
+            .find(|file| file.fh == *fh)
+            .map(|file| Arc::clone(&file.kept))
+    }
+}
+
 struct OpenFile {
     fh: nfs_fh3,
     access: Access,
+    kept: Arc<Kept>,
+}
+
+/// What a file's handles have written since its last COMMIT. One for all of them, so that writes
+/// through several go again in the order they were made.
+#[derive(Default)]
+struct Kept {
     unstable: Mutex<Unstable>,
     /// One COMMIT, with what it sends again, at a time.
     committing: tokio::sync::Mutex<()>,
+    /// Held to write by whoever sends everything again, and to read by new writes and changes of
+    /// size, which the old data would otherwise undo by arriving after them.
+    sending: RwLock<()>,
 }
 
-/// What an open file has written that may not be on the server's disk yet: kept until a COMMIT
+/// What a file has been written that may not be on the server's disk yet: kept until a COMMIT
 /// with the same write verifier says it is, and sent again if the verifier changed, as the server
 /// restarted and may have lost it (RFC 1813 §3.3.21). That is what lets a copy run across a server
 /// restart (FR-NFS-04).
@@ -133,7 +169,8 @@ struct Unstable {
     bytes: u64,
     /// The server's write verifier with these writes.
     verifier: Option<writeverf3>,
-    /// A reply came back with another verifier: every write kept has to go again.
+    /// A reply came back with another verifier: every write kept has to go again. Stays until all
+    /// of them have, so that a try that broke off, or was given up, is not taken for a whole one.
     restarted: bool,
 }
 
@@ -153,18 +190,58 @@ impl Unstable {
     }
 
     fn pending(&self) -> bool {
-        !self.writes.is_empty() || self.restarted
+        !self.writes.is_empty()
     }
 
-    /// Before a COMMIT: how many writes it covers, and, if the server restarted, those to send
-    /// again first, under whatever verifier the server has now.
-    fn begin_commit(&mut self) -> (usize, Option<Vec<(u64, Bytes)>>) {
-        let again = self.restarted.then(|| {
+    /// What the writes kept leave in the file: pieces that do not overlap, so that they can be sent
+    /// in any order, each holding what was written there last.
+    fn newest(&self) -> Vec<(u64, Bytes)> {
+        let mut pieces: BTreeMap<u64, Bytes> = BTreeMap::new();
+        for (start, data) in self.writes.iter().filter(|(_, data)| !data.is_empty()) {
+            let (start, end) = (*start, start + data.len() as u64);
+            let below: Vec<u64> = pieces
+                .range(..end)
+                .rev()
+                .take_while(|(at, piece)| *at + piece.len() as u64 > start)
+                .map(|(at, _)| *at)
+                .collect();
+            for at in below {
+                let Some(mut piece) = pieces.remove(&at) else {
+                    continue;
+                };
+                if at + piece.len() as u64 > end {
+                    pieces.insert(end, piece.split_off((end - at) as usize));
+                }
+                if at < start {
+                    piece.truncate((start - at) as usize);
+                    pieces.insert(at, piece);
+                }
+            }
+            pieces.insert(start, data.clone());
+        }
+        pieces.into_iter().collect()
+    }
+
+    /// After everything kept went again: `verifiers` are those of the replies. If they agree, that is
+    /// what the next COMMIT has to give; if not, the server restarted once more.
+    fn sent_again(&mut self, verifiers: &[writeverf3]) {
+        let first = verifiers.first().copied();
+        if verifiers.iter().all(|verifier| Some(*verifier) == first) {
+            self.verifier = first;
             self.restarted = false;
-            self.verifier = None;
-            self.writes.clone()
-        });
-        (self.writes.len(), again)
+        }
+    }
+
+    /// The file was given this size: what was written past it must not come back. The writes keep
+    /// their places, as a COMMIT on its way counts them.
+    fn cut(&mut self, size: u64) {
+        for (offset, data) in &mut self.writes {
+            let left = size.saturating_sub(*offset);
+            if (data.len() as u64) > left {
+                self.bytes -= data.len() as u64 - left;
+                data.truncate(left as usize);
+            }
+        }
     }
 
     /// After a COMMIT of the first `covered` writes that gave `verifier`: drops them if the server
@@ -239,7 +316,8 @@ impl NfsFs {
             pool,
             handles: HandleCache::new(root, options.handle_ttl),
             export: options.export.trim_end_matches('/').to_owned(),
-            files: Mutex::new(HashMap::new()),
+            files: Mutex::default(),
+            closes_owed: Arc::default(),
             next_id: AtomicU64::new(1),
             capabilities,
             dir_chunk: info.dtpref.clamp(MIN_DIR_CHUNK, MAX_DIR_CHUNK),
@@ -265,6 +343,7 @@ impl NfsFs {
 
     fn file(&self, handle: &RemoteHandle) -> FsResult<Arc<OpenFile>> {
         lock(&self.files)
+            .open
             .get(&handle.id())
             .cloned()
             .ok_or_else(|| FsError::Other("unknown file handle".to_owned()))
@@ -401,6 +480,20 @@ impl NfsFs {
     }
 
     async fn setattr(&self, object: &nfs_fh3, changes: &sattr3) -> Result<Attr, HandleError> {
+        let Nfs3Option::Some(size) = changes.size else {
+            return self.setattr_call(object, changes).await;
+        };
+        let Some(kept) = lock(&self.files).kept(object) else {
+            return self.setattr_call(object, changes).await;
+        };
+        // Nothing goes again between the two, which would make the file longer once more.
+        let _sending = kept.sending.read().await;
+        let attr = self.setattr_call(object, changes).await?;
+        lock(&kept.unstable).cut(size);
+        Ok(attr)
+    }
+
+    async fn setattr_call(&self, object: &nfs_fh3, changes: &sattr3) -> Result<Attr, HandleError> {
         let reply = self
             .pool
             .call(Retry::Idempotent, |c| {
@@ -600,19 +693,14 @@ impl NfsFs {
         }
     }
 
-    /// Writes `data` at `offset`, and keeps it until a COMMIT.
-    async fn write_chunk(&self, file: &OpenFile, offset: u64, data: Bytes) -> FsResult<()> {
-        self.send(file, offset, data, true).await
-    }
-
-    /// Sends one WRITE, repeated for whatever the server did not take. Each part taken is kept for
-    /// the next COMMIT if `keep`; when sending kept data again it is already.
+    /// Sends one WRITE, repeated for whatever the server did not take. `taken` hears of each part it
+    /// took, with the write verifier.
     async fn send(
         &self,
         file: &OpenFile,
         mut offset: u64,
         mut data: Bytes,
-        keep: bool,
+        taken: impl Fn(u64, Bytes, writeverf3),
     ) -> FsResult<()> {
         while !data.is_empty() {
             let reply = self
@@ -641,43 +729,52 @@ impl NfsFs {
                     "NFS: the server accepted none of a write".to_owned(),
                 ));
             }
-            let taken = data.split_to(count);
-            if keep {
-                lock(&file.unstable).wrote(offset, taken, written.verf);
-            } else {
-                lock(&file.unstable).verify(written.verf);
-            }
+            taken(offset, data.split_to(count), written.verf);
             offset += count as u64;
         }
         Ok(())
     }
 
-    /// COMMIT what `file` has written, if anything. If the server restarted since it was written,
-    /// it is all sent again first, and committed then.
+    /// Sends all that is kept of `file` again, as the server restarted. If that fails, or the caller
+    /// gives up, the next COMMIT does it again from the start.
+    async fn send_again(&self, file: &OpenFile) -> FsResult<()> {
+        let _alone = file.kept.sending.write().await;
+        let pieces = lock(&file.kept.unstable).newest();
+        let bytes: usize = pieces.iter().map(|(_, data)| data.len()).sum();
+        warn!(
+            bytes,
+            "the NFS server restarted before written data reached its disk; sending it again"
+        );
+        let verifiers = Mutex::new(Vec::new());
+        let sends = pieces.into_iter().map(|(offset, data)| {
+            self.send(file, offset, data, |_, _, verifier| {
+                lock(&verifiers).push(verifier);
+            })
+        });
+        join_all(sends)
+            .await
+            .into_iter()
+            .collect::<FsResult<Vec<()>>>()?;
+        lock(&file.kept.unstable).sent_again(&lock(&verifiers));
+        Ok(())
+    }
+
+    /// COMMIT what `file` has been written, through whichever handle, if anything. If the server
+    /// restarted since it was written, it is all sent again first, and committed then.
     async fn commit(&self, file: &OpenFile) -> FsResult<()> {
-        let _turn = file.committing.lock().await;
+        let _turn = file.kept.committing.lock().await;
         for _ in 0..=RESENDS {
-            let (covered, again) = {
-                let mut unstable = lock(&file.unstable);
+            let restarted = {
+                let unstable = lock(&file.kept.unstable);
                 if !unstable.pending() {
                     return Ok(());
                 }
-                unstable.begin_commit()
+                unstable.restarted
             };
-            if let Some(again) = again {
-                let bytes: usize = again.iter().map(|(_, data)| data.len()).sum();
-                warn!(
-                    bytes,
-                    "the NFS server restarted before written data reached its disk; sending it again"
-                );
-                let sends = again
-                    .into_iter()
-                    .map(|(offset, data)| self.send(file, offset, data, false));
-                join_all(sends)
-                    .await
-                    .into_iter()
-                    .collect::<FsResult<Vec<()>>>()?;
+            if restarted {
+                self.send_again(file).await?;
             }
+            let covered = lock(&file.kept.unstable).writes.len();
             let reply = self
                 .pool
                 .call(Retry::Idempotent, |c| {
@@ -696,13 +793,41 @@ impl NfsFs {
                 Nfs3Result::Ok(committed) => committed.verf,
                 Nfs3Result::Err((stat, _)) => return Err(file_status(stat)),
             };
-            if lock(&file.unstable).committed(covered, verifier) {
+            if lock(&file.kept.unstable).committed(covered, verifier) {
                 return Ok(());
             }
         }
         Err(FsError::Other(
             "the NFS server kept restarting before written data reached its disk".to_owned(),
         ))
+    }
+
+    /// Tries once more to finish the closes that the connection failed. Returns whether none is left.
+    async fn try_closes(&self) -> bool {
+        let closing: Vec<_> = lock(&self.files)
+            .closing
+            .iter()
+            .map(|(id, file)| (*id, Arc::clone(file)))
+            .collect();
+        for (id, file) in closing {
+            match self.commit(&file).await {
+                Err(FsError::Timeout | FsError::ConnectionLost) => return false,
+                Ok(()) => {
+                    info!("what a closed file had been written reached the NFS server's disk")
+                }
+                Err(FsError::NotFound) => {
+                    debug!("a closed file is gone, and what it was written too")
+                }
+                Err(error) => warn!(%error, "what a closed file had been written may be lost"),
+            }
+            lock(&self.files).closing.remove(&id);
+        }
+        true
+    }
+
+    /// The server may be back: the closes waiting for it go again now.
+    pub(crate) fn retry_closes(&self) {
+        self.closes_owed.notify_one();
     }
 
     async fn lookup_fresh(&self, path: &RemotePath) -> FsResult<FileHandle> {
@@ -821,13 +946,14 @@ impl RemoteFs for NfsFs {
             }
         };
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let mut files = lock(&self.files);
         let file = Arc::new(OpenFile {
-            fh,
             access,
-            unstable: Mutex::new(Unstable::default()),
-            committing: tokio::sync::Mutex::new(()),
+            kept: files.kept(&fh).unwrap_or_default(),
+            fh,
         });
-        lock(&self.files).insert(id, file);
+        files.open.insert(id, file);
+        drop(files);
         Ok(RemoteHandle::new(id))
     }
 
@@ -874,14 +1000,17 @@ impl RemoteFs for NfsFs {
         let file = file.as_ref();
         let parts = (0..data.len()).step_by(chunk).map(|start| {
             let end = (start + chunk).min(data.len());
-            self.write_chunk(file, offset + start as u64, data.slice(start..end))
+            let (offset, part) = (offset + start as u64, data.slice(start..end));
+            self.send(file, offset, part, |offset, taken, verifier| {
+                lock(&file.kept.unstable).wrote(offset, taken, verifier);
+            })
         });
-        join_all(parts)
-            .await
-            .into_iter()
-            .collect::<FsResult<Vec<()>>>()?;
+        let sending = file.kept.sending.read().await;
+        let sent = join_all(parts).await;
+        drop(sending);
+        sent.into_iter().collect::<FsResult<Vec<()>>>()?;
         // What is kept to send again after a restart has to stay bounded.
-        if lock(&file.unstable).bytes >= COMMIT_EVERY {
+        if lock(&file.kept.unstable).bytes >= COMMIT_EVERY {
             self.commit(file).await?;
         }
         Ok(())
@@ -892,10 +1021,34 @@ impl RemoteFs for NfsFs {
         self.commit(&file).await
     }
 
+    /// If the connection fails the COMMIT, or the caller gives up on it, it is sent again later
+    /// ([`finish_closes`]).
     async fn close(&self, handle: RemoteHandle) -> FsResult<()> {
-        let file = lock(&self.files).remove(&handle.id());
+        let file = lock(&self.files).open.remove(&handle.id());
         let file = file.ok_or_else(|| FsError::Other("unknown file handle".to_owned()))?;
-        self.commit(&file).await
+        if !lock(&file.kept.unstable).pending() {
+            return Ok(());
+        }
+        lock(&self.files)
+            .closing
+            .insert(handle.id(), Arc::clone(&file));
+        let mut unfinished = NotifyOnDrop(Some(&self.closes_owed));
+        let result = self.commit(&file).await;
+        if !matches!(result, Err(FsError::Timeout | FsError::ConnectionLost)) {
+            unfinished.0 = None;
+            lock(&self.files).closing.remove(&handle.id());
+        }
+        result
+    }
+
+    fn close_later(&self, handle: RemoteHandle) {
+        let mut files = lock(&self.files);
+        if let Some(file) = files.open.remove(&handle.id())
+            && lock(&file.kept.unstable).pending()
+        {
+            files.closing.insert(handle.id(), file);
+            self.closes_owed.notify_one();
+        }
     }
 
     async fn set_attr(&self, target: AttrTarget<'_>, changes: AttrChanges) -> FsResult<Attr> {
@@ -1065,6 +1218,56 @@ impl RemoteFs for NfsFs {
 }
 
 // ---- Conversions ----
+
+impl Drop for NfsFs {
+    fn drop(&mut self) {
+        // Ends `finish_closes`.
+        self.closes_owed.notify_one();
+        let files = lock(&self.files);
+        let lost = files
+            .open
+            .values()
+            .chain(files.closing.values())
+            .filter(|file| lock(&file.kept.unstable).pending())
+            .count();
+        if lost > 0 {
+            warn!(
+                files = lost,
+                "the NFS drive went away before all that was written was known to be on the server's disk"
+            );
+        }
+    }
+}
+
+/// Wakes [`finish_closes`] unless it is emptied first: also when its future is dropped.
+struct NotifyOnDrop<'a>(Option<&'a Notify>);
+
+impl Drop for NotifyOnDrop<'_> {
+    fn drop(&mut self) {
+        if let Some(notify) = self.0 {
+            notify.notify_one();
+        }
+    }
+}
+
+/// Finishes the closes that the connection failed, for as long as `fs` is in use. The program was
+/// told that its file is closed, so the COMMIT it is owed cannot wait for anyone to ask again.
+pub(crate) async fn finish_closes(fs: Weak<NfsFs>) {
+    loop {
+        let Some(fs) = fs.upgrade() else {
+            return;
+        };
+        let done = fs.try_closes().await;
+        let owed = Arc::clone(&fs.closes_owed);
+        // Not kept while waiting, so that it goes with its drive.
+        drop(fs);
+        if done {
+            owed.notified().await;
+        } else {
+            let _ = timeout(CLOSE_AGAIN_AFTER, owed.notified()).await;
+        }
+    }
+}
 
 fn to_fh(handle: &FileHandle) -> nfs_fh3 {
     nfs_fh3 {
@@ -1383,11 +1586,9 @@ mod tests {
     fn a_commit_with_the_same_verifier_drops_what_it_covered() {
         let mut unstable = Unstable::default();
         unstable.wrote(0, data("ab"), writeverf3([1; 8]));
-        let (covered, again) = unstable.begin_commit();
-        assert_eq!((covered, again), (1, None));
         // Written while the COMMIT was on its way: not covered, so kept.
         unstable.wrote(2, data("cd"), writeverf3([1; 8]));
-        assert!(unstable.committed(covered, writeverf3([1; 8])));
+        assert!(unstable.committed(1, writeverf3([1; 8])));
         assert_eq!(unstable.writes, vec![(2, data("cd"))]);
         assert_eq!(unstable.bytes, 2);
         assert!(unstable.committed(1, writeverf3([1; 8])));
@@ -1403,13 +1604,57 @@ mod tests {
         // The COMMIT finds another verifier: nothing is dropped.
         assert!(!unstable.committed(2, writeverf3([2; 8])));
         assert_eq!(unstable.bytes, 4);
-        let (covered, again) = unstable.begin_commit();
-        assert_eq!(covered, 2);
-        assert_eq!(again, Some(vec![(0, data("ab")), (2, data("cd"))]));
-        // Sent again under the new verifier, then committed under it.
-        unstable.verify(writeverf3([2; 8]));
-        assert!(unstable.committed(covered, writeverf3([2; 8])));
+        assert!(unstable.restarted);
+        assert_eq!(unstable.newest(), vec![(0, data("ab")), (2, data("cd"))]);
+        // Another restart while they went again: all of them have to go once more.
+        unstable.sent_again(&[writeverf3([2; 8]), writeverf3([3; 8])]);
+        assert!(unstable.restarted);
+        // Sent again under one verifier, then committed under it.
+        unstable.sent_again(&[writeverf3([3; 8]), writeverf3([3; 8])]);
+        assert!(unstable.committed(2, writeverf3([3; 8])));
         assert!(!unstable.pending());
+    }
+
+    #[test]
+    fn what_goes_again_is_what_was_written_last() {
+        let mut unstable = Unstable::default();
+        let mut expected = vec![0_u8; 64];
+        // Overlaps of every kind, from a fixed sequence.
+        let mut seed = 7_usize;
+        for byte in 1..=200_u8 {
+            seed = (seed * 1_103 + 12_345) % 65_536;
+            let start = seed % 60;
+            let len = (seed / 64 % 17).min(64 - start);
+            unstable.wrote(
+                start as u64,
+                Bytes::from(vec![byte; len]),
+                writeverf3([1; 8]),
+            );
+            expected[start..start + len].fill(byte);
+        }
+        let pieces = unstable.newest();
+        for pair in pieces.windows(2) {
+            assert!(pair[0].0 + pair[0].1.len() as u64 <= pair[1].0);
+        }
+        let mut sent = vec![0_u8; 64];
+        // In an order nobody would choose.
+        for (offset, data) in pieces.iter().rev() {
+            sent[*offset as usize..][..data.len()].copy_from_slice(data);
+        }
+        assert_eq!(sent, expected);
+    }
+
+    #[test]
+    fn what_was_cut_off_does_not_go_again() {
+        let mut unstable = Unstable::default();
+        unstable.wrote(0, data("abcd"), writeverf3([1; 8]));
+        unstable.wrote(8, data("ef"), writeverf3([1; 8]));
+        unstable.cut(3);
+        assert_eq!(unstable.newest(), vec![(0, data("abc"))]);
+        assert_eq!(unstable.bytes, 3);
+        // A COMMIT from before the cut still counts both.
+        assert!(unstable.committed(2, writeverf3([1; 8])));
+        assert_eq!((unstable.pending(), unstable.bytes), (false, 0));
     }
 
     fn target(export: &str, to: &str) -> FsResult<String> {

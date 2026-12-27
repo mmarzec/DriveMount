@@ -58,6 +58,14 @@ pub trait RemoteFs: Send + Sync + 'static {
     /// Closes a file. The handle is gone even if this fails.
     async fn close(&self, handle: RemoteHandle) -> FsResult<()>;
 
+    /// Closes a file while the connection is away, without waiting for it: for the
+    /// [`SessionFs`](crate::SessionFs) above, which may get this same file system back. The default
+    /// does nothing, as most servers close a file with the session it was opened in. One that owes
+    /// the server something for it does that once the server answers again.
+    fn close_later(&self, handle: RemoteHandle) {
+        let _ = handle;
+    }
+
     /// Changes attributes and returns the result. Extending a file adds zeros, and data cut off by
     /// shrinking it does not come back.
     async fn set_attr(&self, target: AttrTarget<'_>, changes: AttrChanges) -> FsResult<Attr>;
@@ -148,6 +156,10 @@ impl<F: RemoteFs + ?Sized> RemoteFs for Arc<F> {
 
     async fn close(&self, handle: RemoteHandle) -> FsResult<()> {
         (**self).close(handle).await
+    }
+
+    fn close_later(&self, handle: RemoteHandle) {
+        (**self).close_later(handle);
     }
 
     async fn set_attr(&self, target: AttrTarget<'_>, changes: AttrChanges) -> FsResult<Attr> {

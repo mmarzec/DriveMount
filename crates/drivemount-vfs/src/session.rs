@@ -386,7 +386,9 @@ impl RemoteFs for SessionFs {
         .await
     }
 
-    /// Never waits for a session: a handle whose session has gone is closed already.
+    /// Never waits for a session: a handle whose session has gone is closed already. If its file
+    /// system may come back, that is told, for what it still owes the server
+    /// ([`RemoteFs::close_later`]).
     async fn close(&self, handle: RemoteHandle) -> FsResult<()> {
         let Some(file) = lock(&self.files).remove(&handle.id()) else {
             return Err(FsError::Other("unknown file handle".to_owned()));
@@ -394,6 +396,16 @@ impl RemoteFs for SessionFs {
         let (since, id) = file.remote();
         let session = match &*self.state.borrow() {
             State::Up(session) if session.since == since => session.clone(),
+            State::Down {
+                last,
+                since: opened,
+                ..
+            } if *opened == since => {
+                if let Some(fs) = last.upgrade() {
+                    fs.close_later(RemoteHandle::new(id));
+                }
+                return Ok(());
+            }
             _ => return Ok(()),
         };
         match session.fs.close(RemoteHandle::new(id)).await {
