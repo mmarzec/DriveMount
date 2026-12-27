@@ -47,5 +47,5 @@ pub use image::{
     read_image_info, write_image,
 };
 pub use pages::PAGE_SIZE;
-pub use saver::{Saver, Saving, Timer, save_reason};
+pub use saver::{Flush, Saver, Saving, Timer, save_reason};
 pub use snapshot::{Snapshot, SnapshotEntry};

@@ -1,12 +1,17 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! Replacing and moving files, for RAM disk images (spec §5.11, ADR-0006).
+//! Replacing and moving files, and writing out a drive's cache, for RAM disk images (spec §5.11,
+//! ADR-0006).
 
+use std::fs::OpenOptions;
 use std::io;
+use std::os::windows::fs::OpenOptionsExt;
 use std::path::Path;
 
+use drivemount_vfs::DriveLetter;
 use windows::Win32::Storage::FileSystem::{
-    MOVEFILE_COPY_ALLOWED, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+    FILE_ADD_FILE, FILE_FLAG_BACKUP_SEMANTICS, MOVEFILE_COPY_ALLOWED, MOVEFILE_REPLACE_EXISTING,
+    MOVEFILE_WRITE_THROUGH, MoveFileExW,
 };
 use windows::core::PCWSTR;
 
@@ -49,6 +54,22 @@ pub fn move_to(from: &Path, to: &Path) -> io::Result<()> {
         )
     }
     .map_err(|error| os_error(&error))
+}
+
+/// Makes Windows write out what its cache still holds of every file open on a WinFsp drive, and
+/// returns once the drive has it. WinFsp's driver takes a flush of the root folder for one of the
+/// whole volume. That needs neither an administrator, as a handle of the volume itself does, nor
+/// access to the files, which programs may have open for themselves alone.
+///
+/// # Errors
+///
+/// What Windows says: there is no such drive, or its root cannot be opened to add files.
+pub fn flush_drive(letter: DriveLetter) -> io::Result<()> {
+    OpenOptions::new()
+        .access_mode(FILE_ADD_FILE.0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
+        .open(format!(r"{letter}\"))?
+        .sync_all()
 }
 
 #[cfg(test)]

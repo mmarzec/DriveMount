@@ -612,10 +612,19 @@ mod windows {
             }
         }
 
+        /// Stops the drive. That writes out Windows' cache itself, and after it the letter may be
+        /// another drive's, so no save flushes it any more.
+        async fn stop_drive(&self) -> Result<(), MountError> {
+            if let Some(saver) = self.saver.get() {
+                saver.flush_first(None);
+            }
+            self.drive.unmount().await
+        }
+
         /// Stops the drive, then saves what changed while the last save was writing: the drive
         /// was up until then. If that fails, the image of the save before stays (FR-RAM-06).
         async fn stop_and_save_the_rest(&self) -> Result<(), MountError> {
-            let stopped = self.drive.unmount().await;
+            let stopped = self.stop_drive().await;
             if stopped.is_ok()
                 && let Some(saver) = self.saver.get()
                 && let Err(error) = saver.save(Saving::IfChanged).await
@@ -656,6 +665,9 @@ mod windows {
             }
             self.drive.mount(letter, prompter).await?;
             *self.letter.lock().unwrap_or_else(PoisonError::into_inner) = Some(letter);
+            if let Some(saver) = self.saver.get() {
+                saver.flush_first(Some(Arc::new(move || files::flush_drive(letter))));
+            }
             self.start_timer();
             Ok(())
         }
@@ -681,14 +693,14 @@ mod windows {
                 && let Err(error) = saver.save(Saving::IfChanged).await
             {
                 tracing::warn!(%error, "the RAM disk's image could not be saved, so the previous one stays");
-                return self.drive.unmount().await;
+                return self.stop_drive().await;
             }
             self.stop_and_save_the_rest().await
         }
 
         async fn unmount_without_saving(&self) -> Result<(), MountError> {
             self.stop_timer();
-            self.drive.unmount().await
+            self.stop_drive().await
         }
 
         async fn save_now(&self) -> Result<SystemTime, MountError> {

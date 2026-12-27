@@ -6,7 +6,7 @@
 //! the drive's [`RamStatus`].
 
 use std::io;
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use drivemount_vfs::RamStatus;
@@ -37,13 +37,22 @@ struct OnDisk {
 
 /// Saves one disk's image. It is shared by the drive's unmount, its timer and *Save now*; a save
 /// asked for while another writes waits for it, then writes only what it has to (spec §5.11).
+///
+/// While the drive is up, Windows' cache holds what programs last wrote to files they still have
+/// open, for up to a minute. So each save first has that written to the file system
+/// ([`flush_first`](Self::flush_first)): the image would otherwise have such a file at its new size,
+/// with old contents or zeros in it.
 pub struct Saver {
     files: ImageFiles,
     fs: Arc<RamFs>,
     status: watch::Sender<RamStatus>,
     /// Held for the whole of a save, writing included, even when the caller stops waiting.
     on_disk: Arc<Mutex<OnDisk>>,
+    flush: std::sync::Mutex<Option<Flush>>,
 }
+
+/// Has Windows write its cache of the drive to the file system. Blocks.
+pub type Flush = Arc<dyn Fn() -> io::Result<()> + Send + Sync>;
 
 impl Saver {
     /// Saves `fs` as `files`, saying how it goes in `status`. `loaded` is the header of the image
@@ -66,7 +75,14 @@ impl Saver {
             fs,
             status,
             on_disk: Arc::new(Mutex::new(on_disk)),
+            flush: std::sync::Mutex::new(None),
         }
+    }
+
+    /// What each save does before it looks at the file system, while the drive is up; `None` once it
+    /// is about to go, as its letter may then be another drive's.
+    pub fn flush_first(&self, flush: Option<Flush>) {
+        *self.flush.lock().unwrap_or_else(PoisonError::into_inner) = flush;
     }
 
     /// The files it saves to.
@@ -86,22 +102,32 @@ impl Saver {
     /// works (FR-RAM-06).
     pub async fn save(&self, saving: Saving) -> io::Result<Option<SystemTime>> {
         let on_disk = Arc::clone(&self.on_disk).lock_owned().await;
-        let snapshot = self.fs.snapshot();
-        if saving == Saving::IfChanged && snapshot.changes() == on_disk.changes {
-            return Ok(None);
-        }
+        let flush = self
+            .flush
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
         let (files, status) = (self.files.clone(), self.status.clone());
-        let saved_at = SystemTime::now();
-        let meta = ImageMeta {
-            capacity: self.fs.capacity(),
-            generation: on_disk.generation + 1,
-            saved_at,
-        };
-        let changes = snapshot.changes();
+        let fs = Arc::clone(&self.fs);
         // Everything from here is on the blocking thread, lock and all, so that dropping this
         // future leaves no half-done save for the next to run into.
         let saved = tokio::task::spawn_blocking(move || {
             let mut on_disk = on_disk;
+            if let Some(Err(error)) = flush.map(|flush| flush()) {
+                // What did reach the file system is still worth saving.
+                tracing::warn!(%error, "the image may miss the last writes to files still open");
+            }
+            let snapshot = fs.snapshot();
+            let changes = snapshot.changes();
+            if saving == Saving::IfChanged && changes == on_disk.changes {
+                return Ok(None);
+            }
+            let saved_at = SystemTime::now();
+            let meta = ImageMeta {
+                capacity: fs.capacity(),
+                generation: on_disk.generation + 1,
+                saved_at,
+            };
             let mut shown = 0;
             status.send_modify(|status| status.saving = Some(0));
             let written = files.save(&snapshot, meta, |progress| {

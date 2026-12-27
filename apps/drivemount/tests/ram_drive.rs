@@ -759,6 +759,40 @@ async fn a_mode_2_disk_keeps_what_was_written_across_an_unmount() {
     );
 }
 
+/// What a program wrote to a file it still has open is in Windows' cache only: *Save now* and the
+/// unmount put it in the image all the same.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs WinFsp"]
+async fn a_mode_2_disk_saves_what_open_files_were_written() {
+    let images = TempDir::new().unwrap();
+    let saved = kept_disk("RAM open files", 64, images.path());
+    let id = saved.id;
+    let files = ImageFiles::new(images.path().to_owned(), false, id);
+    let mut world = world(vec![saved]);
+    let letter = world.mounted(id).await;
+    let mut open =
+        tokio::task::block_in_place(|| File::create(root(letter).join("open.txt")).unwrap());
+
+    tokio::task::block_in_place(|| open.write_all(b"first").unwrap());
+    world.manager.save_now(id).await.unwrap();
+    assert_eq!(saved_file(&files, "/open.txt").await, b"first");
+
+    tokio::task::block_in_place(|| open.write_all(b", then second").unwrap());
+    world.unmounted(id).await;
+    assert_eq!(saved_file(&files, "/open.txt").await, b"first, then second");
+}
+
+/// What the image has for a small file.
+async fn saved_file(files: &ImageFiles, path: &str) -> Vec<u8> {
+    let loaded = files
+        .load(64 * MIB, |_| std::ops::ControlFlow::Continue(()))
+        .unwrap()
+        .unwrap();
+    let path = RemotePath::new(path).unwrap();
+    let handle = loaded.fs.open(&path, OpenMode::read()).await.unwrap();
+    loaded.fs.read(&handle, 0, 4096).await.unwrap().to_vec()
+}
+
 /// FR-APP-05, OD-9 through a drive: the session's end saves a mode 2 disk however long it takes,
 /// and the image has what was written just before.
 #[tokio::test(flavor = "multi_thread")]

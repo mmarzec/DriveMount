@@ -276,3 +276,34 @@ async fn a_save_whose_caller_stopped_waiting_still_finishes_before_the_next() {
     let image = load(&disk.files).unwrap().fs;
     assert_eq!(read(&image, "small").await.unwrap(), vec![1; 10]);
 }
+
+/// Windows' cache holds the last writes to open files: a save has them written to the file system
+/// first, and only then looks whether anything changed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_save_has_the_drives_cache_written_out_first() {
+    let disk = empty_disk();
+    let (fs, runtime) = (Arc::clone(&disk.fs), tokio::runtime::Handle::current());
+    disk.saver.flush_first(Some(Arc::new(move || {
+        runtime.block_on(write(&fs, "cached", 7, 1000));
+        Ok(())
+    })));
+    disk.saver.save(Saving::IfChanged).await.unwrap().unwrap();
+    let loaded = load(&disk.files).unwrap();
+    assert_eq!(read(&loaded.fs, "cached").await, Some(vec![7; 1000]));
+
+    // Once the drive is about to go there is nothing to flush, and here nothing changed.
+    disk.saver.flush_first(None);
+    assert_eq!(disk.saver.save(Saving::IfChanged).await.unwrap(), None);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_flush_does_not_keep_the_rest_from_being_saved() {
+    let disk = empty_disk();
+    write(&disk.fs, "a", 1, 1000).await;
+    disk.saver.flush_first(Some(Arc::new(|| {
+        Err(std::io::Error::other("no such drive"))
+    })));
+    disk.saver.save(Saving::IfChanged).await.unwrap().unwrap();
+    let loaded = load(&disk.files).unwrap();
+    assert_eq!(read(&loaded.fs, "a").await, Some(vec![1; 1000]));
+}

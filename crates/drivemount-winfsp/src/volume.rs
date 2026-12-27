@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use drivemount_vfs::{CachedFs, DeadlineFs, DriveLetter, MountError, RemoteFs, SessionFs};
+use drivemount_win::files::flush_drive;
 use tokio::runtime::Handle;
 use tokio::sync::watch;
 use tokio::time::timeout;
@@ -93,8 +94,14 @@ pub struct Volume {
     deadline: Arc<Deadline>,
     sessions: Arc<SessionFs>,
     runtime: Handle,
-    host: Mutex<Option<FileSystemHost<Adapter, FineGuard>>>,
+    host: Mutex<Option<Started>>,
     open_files: Arc<Mutex<OpenFiles>>,
+}
+
+/// A drive that is up.
+struct Started {
+    host: FileSystemHost<Adapter, FineGuard>,
+    letter: DriveLetter,
 }
 
 impl Volume {
@@ -176,7 +183,7 @@ impl Volume {
             .map_err(|error| mount_error(letter, error.into()))?;
         host.start_with_threads(self.config.threads)
             .map_err(other("start"))?;
-        *slot = Some(host);
+        *slot = Some(Started { host, letter });
         Ok(())
     }
 
@@ -185,8 +192,19 @@ impl Volume {
     ///
     /// Blocks, so this does not belong on an async worker thread. WinFsp does not call `Close` for
     /// what programs still have open, so follow this with [`close_left_open`](Self::close_left_open).
+    ///
+    /// What Windows' cache holds of a RAM disk's open files is written out first: it goes with the
+    /// drive, although the programs were told that it was written.
     pub fn stop(&self) {
-        let host = self.host().take();
+        let Some(Started { host, letter }) = self.host().take() else {
+            return;
+        };
+        if self.config.caching == Caching::Local
+            && !self.config.read_only
+            && let Err(error) = flush_drive(letter)
+        {
+            warn!(%error, %letter, "what Windows still had to write to open files may be lost");
+        }
         drop(host);
     }
 
@@ -207,7 +225,7 @@ impl Volume {
     }
 
     /// Nothing panics while holding this lock in a way that matters: the host is either there or not.
-    fn host(&self) -> MutexGuard<'_, Option<FileSystemHost<Adapter, FineGuard>>> {
+    fn host(&self) -> MutexGuard<'_, Option<Started>> {
         self.host.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
