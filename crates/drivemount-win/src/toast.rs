@@ -16,7 +16,7 @@
 use std::ffi::c_void;
 use std::io;
 use std::path::Path;
-use std::sync::{Arc, Mutex, PoisonError, mpsc};
+use std::sync::{Arc, Mutex, Once, PoisonError, mpsc};
 use std::thread::{self, JoinHandle};
 
 use windows::Data::Xml::Dom::XmlDocument;
@@ -26,8 +26,9 @@ use windows::UI::Notifications::{
 };
 use windows::Win32::Foundation::CLASS_E_NOAGGREGATION;
 use windows::Win32::System::Com::{
-    CLSCTX_LOCAL_SERVER, COINIT_MULTITHREADED, CoInitializeEx, CoRegisterClassObject,
-    CoRevokeClassObject, CoUninitialize, IClassFactory, IClassFactory_Impl, REGCLS_MULTIPLEUSE,
+    CLSCTX_LOCAL_SERVER, COINIT_MULTITHREADED, CoIncrementMTAUsage, CoInitializeEx,
+    CoRegisterClassObject, CoRevokeClassObject, CoUninitialize, IClassFactory, IClassFactory_Impl,
+    REGCLS_MULTIPLEUSE,
 };
 use windows::Win32::UI::Notifications::{
     INotificationActivationCallback, INotificationActivationCallback_Impl,
@@ -98,11 +99,28 @@ pub fn register(app: &AppId, exe: &Path) -> io::Result<()> {
 /// # Errors
 /// If the registry refuses.
 pub fn unregister(app: &AppId) -> io::Result<()> {
+    keep_apartment();
     if let Ok(history) = ToastNotificationManager::History() {
         let _ = history.ClearWithId(&HSTRING::from(&app.aumid));
     }
     delete_tree(&aumid_key(&app.aumid))?;
     delete_tree(&clsid_key(app.activator))
+}
+
+/// Keeps COM's multithreaded apartment, and so the notification libraries, until the process ends.
+/// Everything here that calls Windows Runtime does this first.
+///
+/// Otherwise the thread of [`serve_class`] may be the only one in that apartment. A thread with no
+/// apartment of its own then uses that one unasked, and when the class's thread leaves, Windows unloads
+/// the libraries: under a call that still runs, and under the factories that `windows-core` keeps for
+/// the next.
+fn keep_apartment() {
+    static KEPT: Once = Once::new();
+    KEPT.call_once(|| {
+        // SAFETY: takes nothing from here. The cookie, which would undo it, is not kept, as it is
+        // meant to last. Should it fail, things are as they were without it.
+        let _ = unsafe { CoIncrementMTAUsage() };
+    });
 }
 
 fn aumid_key(aumid: &str) -> String {
@@ -173,6 +191,7 @@ impl Toasts {
     /// # Errors
     /// The thread could not be made, or COM refused the class.
     pub fn start(app: &AppId, on_click: OnClick) -> io::Result<Self> {
+        keep_apartment();
         let (stop, stopped) = mpsc::channel::<()>();
         let (registered, result) = mpsc::channel();
         let clsid = guid(app.activator);
@@ -247,7 +266,7 @@ impl Toasts {
 
 impl Drop for Toasts {
     fn drop(&mut self) {
-        // First: released after the class's thread has left the apartment, they crash.
+        // First, so that no toast calls back once this is gone.
         self.kept
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
