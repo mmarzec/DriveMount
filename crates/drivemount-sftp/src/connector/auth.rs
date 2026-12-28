@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! Logging in: password, key file with an optional certificate, SSH agent, *Ask each time*, and
-//! keyboard-interactive where the server wants it (FR-SSH-01 to FR-SSH-07, spec Â§5.7).
+//! keyboard-interactive where the server wants it (FR-SSH-01 to FR-SSH-07, spec §5.7).
 //!
 //! The server's list of methods decides what is tried, so a method it does not offer costs neither
 //! a dialog nor a failed attempt. A profile's method is tried once: a refusal is E-AUTH, and only a
@@ -547,7 +547,7 @@ impl<'a> Login<'a> {
     }
 
     /// The answer to a password prompt, if this profile has one. A *Password* profile that has none
-    /// yet asks through the password dialog, which can offer *Remember* (spec Â§7.4.1).
+    /// yet asks through the password dialog, which can offer *Remember* (spec §7.4.1).
     async fn password_for_prompt(&mut self) -> Result<Option<Secret<String>>, ConnectError> {
         if self.password.is_none() && matches!(self.connector.profile.auth, Auth::Password(_)) {
             self.ask_password().await?;
@@ -655,7 +655,7 @@ impl<'a> Login<'a> {
     }
 
     /// `None` for other than RSA. For RSA, the best hash the server names, or SHA-512 if it names
-    /// neither: never SHA-1 (FR-SSH-02, spec Â§8).
+    /// neither: never SHA-1 (FR-SSH-02, spec §8).
     async fn rsa_hash(&self, key: &KeyData) -> Result<Option<HashAlg>, ConnectError> {
         if key.rsa().is_none() {
             return Ok(None);
@@ -766,7 +766,7 @@ fn load_certificate(key_path: &Path, key: &PrivateKey) -> Option<Certificate> {
 }
 
 /// Signs a certificate login with a key in memory. `russh`'s `authenticate_openssh_cert` would name
-/// an RSA certificate with SHA-1 (`ssh-rsa-cert-v01`), which spec Â§8 leaves out and OpenSSH refuses.
+/// an RSA certificate with SHA-1 (`ssh-rsa-cert-v01`), which spec §8 leaves out and OpenSSH refuses.
 struct KeySigner(Arc<PrivateKey>);
 
 impl Signer for KeySigner {

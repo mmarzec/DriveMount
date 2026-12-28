@@ -461,7 +461,8 @@ mod tests {
             Credentials::Current,
         )
         .unwrap_err();
-        assert_eq!(error.code, 53, "{error}");
+        // 53 nearly always, but now and then 64, `ERROR_NETNAME_DELETED`.
+        assert!(matches!(error.code, 53 | 64), "{error}");
     }
 
     #[test]

@@ -30,14 +30,16 @@ const MOST_FILES: u32 = 7;
 const SECONDS_IN_A_DAY: u64 = 24 * 60 * 60;
 
 /// The crates whose level the setting is for.
-const OUR_CRATES: [&str; 8] = [
+const OUR_CRATES: [&str; 10] = [
     "drivemount",
     "drivemount_app",
     "drivemount_core",
     "drivemount_nfs",
+    "drivemount_ram",
     "drivemount_sftp",
     "drivemount_smb",
     "drivemount_vfs",
+    "drivemount_win",
     "drivemount_winfsp",
 ];
 
@@ -476,6 +478,27 @@ mod tests {
         assert_eq!(lines(LogLevel::Info), 3);
         assert_eq!(lines(LogLevel::Warn), 2);
         assert_eq!(lines(LogLevel::Error), 1);
+    }
+
+    /// A crate left out here would have its Info lines dropped, which nobody would notice.
+    #[test]
+    fn every_crate_of_ours_is_listed() {
+        let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../crates");
+        let mut ours: Vec<String> = fs::read_dir(folder)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.join("Cargo.toml").exists())
+            .map(|path| {
+                path.file_name()
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .replace('-', "_")
+            })
+            .chain(["drivemount".to_owned(), "drivemount_app".to_owned()])
+            .collect();
+        ours.sort();
+        assert_eq!(ours, OUR_CRATES);
     }
 
     /// NFR-SEC-02: a library's debug lines can hold anything.

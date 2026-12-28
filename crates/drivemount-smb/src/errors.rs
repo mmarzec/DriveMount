@@ -13,6 +13,7 @@ use crate::other::{account, parse_letter, server_of};
 pub const SMB_PORT: u16 = 445;
 
 pub const ERROR_BAD_NETPATH: u32 = 53;
+pub const ERROR_NETNAME_DELETED: u32 = 64;
 pub const ERROR_BAD_NET_NAME: u32 = 67;
 pub const ERROR_ALREADY_ASSIGNED: u32 = 85;
 pub const ERROR_INVALID_PASSWORD: u32 = 86;
@@ -45,8 +46,9 @@ pub fn mount_error(error: &WNetError, mapping: &Mapping<'_>) -> MountError {
             server: mapping.server.to_owned(),
         }
         .into(),
-        // An unknown name too: SMB has no E-DNS (spike M3-01 §3).
-        ERROR_BAD_NETPATH => ConnectError::HostUnreachable {
+        // An unknown name too: SMB has no E-DNS (spike M3-01 §3). Now and then Windows says 64
+        // instead, that the name is no longer available.
+        ERROR_BAD_NETPATH | ERROR_NETNAME_DELETED => ConnectError::HostUnreachable {
             host: mapping.server.to_owned(),
             port: SMB_PORT,
         }
@@ -133,13 +135,12 @@ mod tests {
                 server: "nas".to_owned(),
             })
         );
-        assert_eq!(
-            failed(53),
-            MountError::Connect(ConnectError::HostUnreachable {
-                host: "nas".to_owned(),
-                port: 445,
-            })
-        );
+        let unreachable = MountError::Connect(ConnectError::HostUnreachable {
+            host: "nas".to_owned(),
+            port: 445,
+        });
+        assert_eq!(failed(53), unreachable);
+        assert_eq!(failed(64), unreachable);
         assert_eq!(failed(85), MountError::LetterTaken(letter('S')));
         assert_eq!(failed(1202), MountError::LetterTaken(letter('S')));
     }
