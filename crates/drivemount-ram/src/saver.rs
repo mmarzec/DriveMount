@@ -184,11 +184,13 @@ impl Saver {
             ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
             loop {
                 tokio::select! {
+                    // Dropped as a tick was due: no more saves, as nobody may want one now.
+                    biased;
+                    _ = stopped.changed() => return,
                     _ = ticks.tick() => {
                         // A failure is in the status, for the row.
                         let _ = saver.save(Saving::IfChanged).await;
                     }
-                    _ = stopped.changed() => return,
                 }
             }
         });

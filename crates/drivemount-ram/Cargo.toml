@@ -26,4 +26,4 @@ tokio = { workspace = true }
 tempfile = { workspace = true }
 drivemount-vfs = { workspace = true, features = ["testing"] }
 proptest = { workspace = true }
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "test-util"] }

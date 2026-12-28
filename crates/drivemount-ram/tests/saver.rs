@@ -233,22 +233,26 @@ async fn a_failed_save_keeps_the_old_image_and_says_why_until_one_works() {
     assert_eq!(read(&image, "b").await.unwrap(), vec![2; 100]);
 }
 
-#[tokio::test(flavor = "multi_thread")]
+/// On a paused clock, which goes on only when nothing else is running, a save included. So no tick
+/// comes between creating the file and filling it, which would rightly make two saves, and it does
+/// not matter how long the disk takes.
+#[tokio::test(start_paused = true)]
 async fn the_timer_saves_what_changed_and_stops_when_dropped() {
-    const PERIOD: Duration = Duration::from_millis(200);
+    const PERIOD: Duration = Duration::from_secs(60);
     let disk = empty_disk();
+    let started = tokio::time::Instant::now();
     let timer = Saver::every(Arc::clone(&disk.saver), PERIOD);
-    tokio::time::sleep(PERIOD * 2).await;
+    tokio::time::sleep(PERIOD * 5 / 2).await;
     assert_eq!(generation(&disk.files), None, "nothing changed");
 
     write(&disk.fs, "a", 1, 100).await;
     let mut status = disk.status.clone();
-    let started = Instant::now();
-    tokio::time::timeout(PERIOD * 10, status.wait_for(|s| s.last_saved.is_some()))
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(started.elapsed() <= PERIOD * 2, "{:?}", started.elapsed());
+    status.wait_for(|s| s.last_saved.is_some()).await.unwrap();
+    let waited = started.elapsed();
+    assert!(
+        (PERIOD * 3..PERIOD * 3 + Duration::from_secs(1)).contains(&waited),
+        "saved at the next tick, not after {waited:?}"
+    );
     tokio::time::sleep(PERIOD * 3).await;
     assert_eq!(generation(&disk.files), Some(1), "one save for one change");
 
