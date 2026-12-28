@@ -2,6 +2,12 @@
 
 Notes for the next session: decisions, open issues and anything half-done. Newest first.
 
+## 2026-12-28: CI fixed
+
+- **`zbus` 5.19.0 → 5.19.1** for RUSTSEC-2026-0724 (Linux only, through AccessKit), and **`field-offset` 0.3.6 → 0.3.8**, as 0.3.6 has been yanked, with no reason given (through Slint, so in the shipped exe; the changes were read: they correct an unsound lifetime, drop the build script and add no dependency). `cargo update -p` also moves `windows-sys` and `getrandom` of other crates to older versions, so only these entries of `Cargo.lock` were changed, by hand; `--locked` accepts it.
+- **`the_timer_saves_what_changed_and_stops_when_dropped`** wrote its file just as a tick was due. A tick between creating the file and filling it rightly gives two saves. It now runs on Tokio's paused clock (`test-util`, tests only).
+- **Fixed, found by that:** a save timer dropped just as a tick was due saved once more half the time, so possibly after *Unmount anyway*. The timer now looks at the drop first.
+
 ## 2026-12-27: Data loss found by a code review
 
 **Status: done, committed on `main` (not pushed).** `fmt`, `clippy --workspace --all-targets -D warnings`, the SPDX check and `cargo test --workspace` (1,552 passed, 232 ignored) pass. Also run here: the NFS tests against knfsd (`nfsfs`, `connector`, `nfs_drive` with 5,000 fsx operations), winfsp-tests on all four drives, and the RAM drive tests but the rate test, both memory tests, fsx 100,000 and the two image refusals. CI not run. **`cargo deny` fails** on an advisory new since M5-09, RUSTSEC-2026-0724 in `zbus` 5.19.0: it comes with Slint's Linux accessibility, so it is not in the Windows build, but CI will stop on it.
