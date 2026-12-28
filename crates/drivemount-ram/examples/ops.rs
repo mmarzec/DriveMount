@@ -141,6 +141,24 @@ async fn bench(name: &str, fs: Arc<dyn RemoteFs>) {
         }
     }
 
+    let secs = timed(1, |_| {
+        let fs = Arc::clone(&fs);
+        async move {
+            let mode = OpenMode::write(Disposition::CreateNew);
+            let handle = fs.open(&path("/log"), mode).await.unwrap();
+            let line = Bytes::from(vec![1u8; 100]);
+            for i in 0..OPS {
+                fs.write(&handle, i * 100, line.clone()).await.unwrap();
+            }
+            fs.close(handle).await.unwrap();
+        }
+    })
+    .await;
+    println!(
+        "  append 100 B, 1 thread:                     {:>10.0} ops/s",
+        OPS as f64 / secs
+    );
+
     for threads in [1, THREADS] {
         let secs = timed(threads, |t| {
             let fs = Arc::clone(&fs);

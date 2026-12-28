@@ -189,3 +189,29 @@ fn stopping_the_drive_writes_out_files_still_open() {
 fn a_drive_that_is_not_there_cannot_be_flushed() {
     assert!(flush_drive(free_letter()).is_err());
 }
+
+/// Windows keeps the details of what is open on a RAM disk without a time limit. So this is of a folder
+/// nobody has open; one that is shows its new time once it has been closed.
+#[test]
+fn a_folders_time_follows_its_entries() {
+    for network_drive in [true, false] {
+        let disk = RamDisk::shown_as(network_drive);
+        let folder = disk.path("folder");
+        fs::create_dir(&folder).unwrap();
+        let time = || fs::metadata(&folder).unwrap().modified().unwrap();
+        let mut last = time();
+        let mut later = |what: &str| {
+            let now = time();
+            assert!(now > last, "{what}: {now:?} after {last:?}");
+            last = now;
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        std::thread::sleep(Duration::from_millis(20));
+        fs::write(folder.join("file"), "data").unwrap();
+        later("a new file");
+        fs::rename(folder.join("file"), folder.join("other")).unwrap();
+        later("a rename");
+        fs::remove_file(folder.join("other")).unwrap();
+        later("a removal");
+    }
+}

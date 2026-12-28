@@ -2,7 +2,7 @@
 
 //! [`RamFs`]: the tree, the handles and the space they use, under one lock.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, TryReserveError};
 use std::hash::{BuildHasher, Hasher};
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -10,7 +10,7 @@ use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant, SystemTime};
 
 use async_trait::async_trait;
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use drivemount_vfs::{
     Access, Attr, AttrChanges, AttrTarget, Capabilities, DirEntry, Disposition, FileKind, FsError,
     FsResult, FsStats, NameError, NameIndex, OpenMode, RamStatus, RemoteFs, RemoteHandle,
@@ -79,7 +79,8 @@ impl Hasher for IdHasher {
 ///   what is used. Overwriting bytes a file already holds never fails, so a full disk can still be
 ///   rewritten in place.
 /// - **Pages cut to fit:** a file takes the bytes written to it, in pages of up to 64 KiB; holes take
-///   nothing.
+///   nothing. While a file is open, the page it was last appended to may have room for more.
+/// - **No memory left** for file data is [`FsError::NoSpace`] too, and changes nothing.
 /// - **Snapshots:** [`snapshot`](Self::snapshot) copies pointers to the nodes under the lock, one
 ///   per 256, and reads the tree from them after it: writes wait microseconds, not the time the tree
 ///   takes to read. Nodes and pages shared with a snapshot are copied before they change.
@@ -259,6 +260,13 @@ fn is_a_directory() -> FsError {
 
 fn invalid_handle() -> FsError {
     FsError::Other("invalid handle".to_owned())
+}
+
+/// Windows has no memory for the data, though the disk's size allows it. To programs it is a full
+/// disk, which they can deal with.
+fn out_of_memory(error: TryReserveError) -> FsError {
+    tracing::warn!(%error, "there is no memory for the RAM disk's data");
+    FsError::NoSpace
 }
 
 /// A node the tree points at is missing: a bug, reported rather than panicking.
@@ -497,6 +505,13 @@ impl State {
         self.changes += 1;
     }
 
+    /// An entry came into the directory `ino` or left it.
+    fn entries_changed(&mut self, ino: Ino) -> FsResult<()> {
+        self.node_mut(ino)?.meta.mtime = SystemTime::now();
+        self.changed();
+        Ok(())
+    }
+
     /// Whether `bytes` more fit under the limit.
     fn fits(&self, bytes: u64) -> bool {
         self.used
@@ -647,7 +662,7 @@ impl State {
                     pages: Pages::default(),
                 };
                 let ino = self.link(parent, name, Body::File(file))?;
-                self.changed();
+                self.entries_changed(parent)?;
                 Ok(ino)
             }
             Err(error) => Err(error),
@@ -660,7 +675,7 @@ impl State {
             return Ok(());
         }
         let before = file.pages.bytes();
-        file.pages.truncate(size);
+        file.pages.truncate(size).map_err(out_of_memory)?;
         file.size = size;
         let freed = before - file.pages.bytes();
         self.node_mut(ino)?.meta.mtime = SystemTime::now();
@@ -694,7 +709,9 @@ impl State {
             .checked_add(file.pages.growth(offset, data.len() as u64))
             .filter(|&used| used <= self.capacity)
             .ok_or(FsError::NoSpace)?;
-        file.pages.write_staged(offset, data, staged);
+        file.pages
+            .write(offset, data, staged)
+            .map_err(out_of_memory)?;
         file.size = file.size.max(end);
         node.meta.mtime = now;
         self.used = used;
@@ -796,8 +813,8 @@ impl State {
         node.parent = to_parent;
         node.name = to_name;
         self.used += needed;
-        self.changed();
-        Ok(())
+        self.entries_changed(from_parent)?;
+        self.entries_changed(to_parent)
     }
 }
 
@@ -913,15 +930,14 @@ impl RemoteFs for RamFs {
             return Err(is_a_directory());
         };
         let len = u64::from(len).min(file.size.saturating_sub(offset));
-        let mut out = BytesMut::zeroed(len as usize);
-        file.pages.read(offset, &mut out);
-        Ok(out.freeze())
+        let data = file.pages.read(offset, len as usize);
+        Ok(data.map_err(out_of_memory)?.into())
     }
 
     async fn write(&self, handle: &RemoteHandle, offset: u64, data: Bytes) -> FsResult<()> {
         let now = SystemTime::now();
         // Big writes are copied into pages before the lock, so that writers copy in parallel.
-        let mut staged = Staged::new(offset, &data);
+        let mut staged = Staged::new(offset, &data).map_err(out_of_memory)?;
         let mut state = self.state_mut();
         let open = state.handle(handle)?;
         if open.access == Access::Read {
@@ -945,8 +961,12 @@ impl RemoteFs for RamFs {
             .ok_or_else(invalid_handle)?;
         let node = state.node_mut(open.ino)?;
         node.open -= 1;
-        if node.open == 0 && !node.linked {
-            state.drop_node(open.ino);
+        if node.open == 0 {
+            if !node.linked {
+                state.drop_node(open.ino);
+            } else if let Body::File(file) = &mut node.body {
+                file.pages.tidy();
+            }
         }
         Ok(())
     }
@@ -964,7 +984,7 @@ impl RemoteFs for RamFs {
         }
         let (parent, name) = state.parent(path)?;
         let ino = state.link(parent, name, Body::Dir)?;
-        state.changed();
+        state.entries_changed(parent)?;
         Ok(state.node(ino)?.attr())
     }
 
@@ -975,8 +995,7 @@ impl RemoteFs for RamFs {
         }
         let (parent, name) = state.parent(path)?;
         state.unlink(parent, name)?;
-        state.changed();
-        Ok(())
+        state.entries_changed(parent)
     }
 
     async fn remove_dir(&self, path: &RemotePath) -> FsResult<()> {
@@ -989,8 +1008,7 @@ impl RemoteFs for RamFs {
         }
         let (parent, name) = state.parent(path)?;
         state.unlink(parent, name)?;
-        state.changed();
-        Ok(())
+        state.entries_changed(parent)
     }
 
     async fn rename(&self, from: &RemotePath, to: &RemotePath, replace: bool) -> FsResult<()> {

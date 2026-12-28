@@ -27,7 +27,7 @@ use drivemount_vfs::{Attr, FileKind, FsError};
 
 use crate::RamFs;
 use crate::fs::entry_cost;
-use crate::pages::{PAGE_SIZE, Pages};
+use crate::pages::{PAGE_SIZE, Page, Pages, page_of};
 use crate::snapshot::{Snapshot, SnapshotEntry};
 
 /// The format version this DriveMount writes, and the newest it reads.
@@ -353,7 +353,7 @@ const AHEAD: usize = 128;
 /// four fifths of a 4 GiB load (2.2 s of 3.7 s, M5-07); for a big load, helper threads make and
 /// touch full pages ahead, so the faults are paid while the reader reads and checks.
 struct Fresh {
-    made: Option<mpsc::Receiver<Arc<[u8]>>>,
+    made: Option<mpsc::Receiver<Page>>,
 }
 
 impl Fresh {
@@ -372,7 +372,11 @@ impl Fresh {
                     .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
                     .is_ok()
                 {
-                    if send.send(zeroed(PAGE_SIZE as usize)).is_err() {
+                    // With no memory, the reader finds that out for itself.
+                    let Ok(page) = page_of(&ZEROS) else {
+                        break;
+                    };
+                    if send.send(page).is_err() {
                         break;
                     }
                 }
@@ -382,24 +386,19 @@ impl Fresh {
     }
 
     /// A page of `len` zeros with no other owner: a made one when it is a full page.
-    fn page(&self, len: usize) -> Arc<[u8]> {
+    fn page(&self, len: usize) -> io::Result<Page> {
         if len == PAGE_SIZE as usize
             && let Some(page) = self.made.as_ref().and_then(|made| made.recv().ok())
         {
-            return page;
+            return Ok(page);
         }
-        zeroed(len)
+        Ok(page_of(&ZEROS[..len])?)
     }
 }
 
 /// What new pages are copied from: a `memcpy`, fast in every build, where filling with zeros
 /// byte by byte is not in a debug one.
 static ZEROS: [u8; PAGE_SIZE as usize] = [0; PAGE_SIZE as usize];
-
-/// `len` zeros, at most a page, in a page of their own.
-fn zeroed(len: usize) -> Arc<[u8]> {
-    Arc::from(&ZEROS[..len])
-}
 
 /// Checksums what is read through it.
 struct Checking<R> {
@@ -664,7 +663,7 @@ pub fn read_image<R: Read>(
                 }
                 next_page = index + 1;
                 // At most a page, read where it stays: one copy.
-                let mut page = fresh.page(len as usize);
+                let mut page = fresh.page(len as usize).map_err(ImageError::Io)?;
                 let Some(bytes) = Arc::get_mut(&mut page) else {
                     unreachable!("a page just made has no other owner");
                 };

@@ -20,10 +20,10 @@ use tokio::time::timeout;
 use tracing::{debug, debug_span, info, warn};
 use windows::Win32::Foundation::{
     NTSTATUS, STATUS_ACCESS_DENIED, STATUS_DIRECTORY_NOT_EMPTY, STATUS_END_OF_FILE,
-    STATUS_INVALID_DEVICE_REQUEST, STATUS_IO_TIMEOUT, STATUS_MEDIA_WRITE_PROTECTED,
-    STATUS_NETWORK_UNREACHABLE, STATUS_NOT_A_DIRECTORY, STATUS_NOT_SUPPORTED,
-    STATUS_OBJECT_NAME_COLLISION, STATUS_OBJECT_NAME_INVALID, STATUS_OBJECT_NAME_NOT_FOUND,
-    STATUS_OBJECT_PATH_NOT_FOUND,
+    STATUS_INSUFFICIENT_RESOURCES, STATUS_INVALID_DEVICE_REQUEST, STATUS_IO_TIMEOUT,
+    STATUS_MEDIA_WRITE_PROTECTED, STATUS_NETWORK_UNREACHABLE, STATUS_NOT_A_DIRECTORY,
+    STATUS_NOT_SUPPORTED, STATUS_OBJECT_NAME_COLLISION, STATUS_OBJECT_NAME_INVALID,
+    STATUS_OBJECT_NAME_NOT_FOUND, STATUS_OBJECT_PATH_NOT_FOUND,
 };
 use windows::Win32::Storage::FileSystem::{
     FILE_APPEND_DATA, FILE_ATTRIBUTE_READONLY, FILE_WRITE_DATA,
@@ -222,6 +222,16 @@ pub(crate) async fn close_left_open(fs: &Stack, files: Vec<Arc<OpenFile>>) {
 async fn settle(file: &OpenFile) -> FsResult<()> {
     file.behind.settle().await;
     file.behind.take_failed().map_or(Ok(()), Err)
+}
+
+/// A copy of what a program writes, or `STATUS_INSUFFICIENT_RESOURCES` if there is no memory for it:
+/// that write fails, where Rust would otherwise end the program and every drive with it.
+fn copied(data: &[u8]) -> Result<Bytes, FspError> {
+    let mut copy = Vec::new();
+    copy.try_reserve_exact(data.len())
+        .map_err(|_| status(STATUS_INSUFFICIENT_RESOURCES))?;
+    copy.extend_from_slice(data);
+    Ok(copy.into())
 }
 
 /// Writes all of `data`, in pieces the server takes, side by side (spec §5.6).
@@ -930,11 +940,13 @@ impl FileSystemContext for Adapter {
             if self.local {
                 // As fast as memory: going on behind the program would only cost a task.
                 let handle = self.writer(context).await.map_err(fail)?;
-                write_all(&self.fs, &handle, offset, Bytes::copy_from_slice(data))
+                let data = copied(data)?;
+                write_all(&self.fs, &handle, offset, data)
                     .await
                     .map_err(fail)?;
             } else {
-                self.write_behind(context, offset, Bytes::copy_from_slice(data))
+                let data = copied(data)?;
+                self.write_behind(context, offset, data)
                     .await
                     .map_err(fail)?;
             }
