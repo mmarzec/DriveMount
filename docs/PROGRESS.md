@@ -2,6 +2,20 @@
 
 Notes for the next session: decisions, open issues and anything half-done. Newest first.
 
+## 2026-12-28: The rest of the code review
+
+**Status: done, committed on `main`.** `fmt`, `clippy --workspace --all-targets -D warnings`, `cargo deny`, the SPDX check and `cargo test --workspace` (1,565 passed, 232 ignored) pass, and winfsp-tests on all four drives. The RAM drive tests ran but for the rate test, the 4 GiB one and fsx 100,000.
+
+- **Seen once each, cause not found:**
+  - `the_session_end_saves_a_mode_2_disk` could not read its image back (`load` gave an error; which one was not kept). It passed about 240 times after that, 178 of them under load, and 250 images of 128 MiB saved and loaded in a loop were all good. If it comes back, the error in the test's output says whether the image was damaged or only could not be opened.
+  - winfsp-tests' `exec_rename_dir_test` on the `MemFs` drive: access denied renaming the folder of a program that had just run, 1 of 4 runs. Perhaps another program, such as Defender, still had it open.
+
+- **The toast crash** (0xc0000005 in `wpnapps.dll_unloaded`, a few `drivemount-win` test runs in 100). The thread of the toasts' COM class could be the only one in COM's multithreaded apartment. A thread without one of its own then used that, and when the class's thread left, Windows unloaded the notification libraries under it, and under the factories `windows-core` keeps. `toast.rs` now keeps the apartment for the process (`CoIncrementMTAUsage`). The app drops its toasts only as it quits, so it could crash only then. `tests/toast_apartment.rs` (new, a process of its own) crashed every time before.
+- **SMB: 64 `ERROR_NETNAME_DELETED`** is E-HOST-UNREACHABLE now, not E-INTERNAL: Windows gives it now and then instead of 53 for a server that is not there. That also was the flaky `a_share_on_a_name_that_does_not_resolve_is_bad_netpath`.
+- **The log** has the Info and Debug lines of `drivemount_ram` and `drivemount_win`, which `OUR_CRATES` left out; a test compares it with `crates/`.
+- **`RamFs`** (spec §5.11): folders' modified times follow their entries; no memory for file data fails the call instead of ending the app (`tests/out_of_memory.rs`, with an allocator that refuses); small appends no longer copy the page each time. In process (`examples/ops.rs`, medians of 4): 100-byte appends 61,000 → 1,960,000/s, random 4 KiB writes 7–19% faster, creating small files on 8 threads 12% slower, the rest within noise. 359 B of bookkeeping per 1 KiB file, still within `ENTRY_COST`.
+- **Left as it is:** a folder that is held open shows its old modified time until it is closed. Telling WinFsp of each change would cost every create a trip to the kernel.
+
 ## 2026-12-28: CI fixed
 
 - **`zbus` 5.19.0 → 5.19.1** for RUSTSEC-2026-0724 (Linux only, through AccessKit), and **`field-offset` 0.3.6 → 0.3.8**, as 0.3.6 has been yanked, with no reason given (through Slint, so in the shipped exe; the changes were read: they correct an unsound lifetime, drop the build script and add no dependency). `cargo update -p` also moves `windows-sys` and `getrandom` of other crates to older versions, so only these entries of `Cargo.lock` were changed, by hand; `--locked` accepts it.
