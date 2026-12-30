@@ -1,6 +1,6 @@
 # DriveMount
 
-DriveMount is a Windows desktop application to easily manage, mount and unmount remote network drives, and assign them drive letters. Supported protocols: SSH (SFTP), SMB (Samba) and NFS (v3). It keeps a list of connections, mounts or unmounts each with one click, restores mounts at start-up and after network drops, and lives in the system tray.
+DriveMount is a Windows desktop application to easily manage, mount and unmount remote network drives, and assign them drive letters. Supported protocols: SSH (SFTP), SMB (Samba) and NFS (v3). It also makes RAM disks: drives kept in memory, which can save their contents to a file. It keeps a list of connections, mounts or unmounts each with one click, restores mounts at start-up and after network drops, and lives in the system tray.
 
 It is a native Rust program built on [WinFsp](https://winfsp.dev). It needs no external SSHFS tooling and runs as a normal, unelevated user process.
 
@@ -52,6 +52,7 @@ cargo install --locked --version 0.22.2 cargo-audit
 | `crates/drivemount-sftp` | `RemoteFs` over SFTP, and its connector |
 | `crates/drivemount-smb` | Native Windows SMB mappings (M3) |
 | `crates/drivemount-nfs` | `RemoteFs` over NFSv3 (M4) |
+| `crates/drivemount-ram` | RAM disks: the file system in memory, and its image files (M5) |
 | `crates/drivemount-win` | Windows helpers: credentials, drive letters, shell, WinFsp detection |
 | `crates/drivemount-winfsp` | Adapter from `RemoteFs` to a WinFsp drive |
 | `scripts` | CI checks, installers and packaging |

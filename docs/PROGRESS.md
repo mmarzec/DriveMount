@@ -2,6 +2,14 @@
 
 Notes for the next session: decisions, open issues and anything half-done. Newest first.
 
+## 2026-12-30: v0.4.0 unsigned pre-release
+
+**Status: workspace bumped to 0.4.0 (`Cargo.toml` and the workspace's own entries in `Cargo.lock`), committed and tagged `v0.4.0` at the owner's request; the release workflow drafts an unsigned pre-release for the owner to check and publish.** Adds RAM disks (M5, modes *None* and *Save on unmount*) and the data-loss fixes of 2026-12-27 and 28 since 0.3.0.
+
+- **M5-10's docs:** the user guide's RAM disk section, its error messages and image paths; the README names RAM disks.
+- **`zbus` 5.19.2 and `zvariant` 5.15.2** for RUSTSEC-2026-0740 and -0741 (Linux only, not in the Windows exe), with only their four entries of `Cargo.lock` changed, as on 2026-12-28.
+- **G6 is not passed yet:** H-15 (sign-out, restart and forced shutdown with a mode 2 disk) and the upgrade from 0.3.0 that keeps the profiles have no recorded result, so the FR-RAM rows keep "–" in TRACEABILITY.md and M5-10 and §9.5 stay unticked.
+
 ## 2026-12-28: The rest of the code review
 
 **Status: done, committed on `main`.** `fmt`, `clippy --workspace --all-targets -D warnings`, `cargo deny`, the SPDX check and `cargo test --workspace` (1,565 passed, 232 ignored) pass, and winfsp-tests on all four drives. The RAM drive tests ran but for the rate test, the 4 GiB one and fsx 100,000.

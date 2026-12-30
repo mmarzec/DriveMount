@@ -1,6 +1,6 @@
 # DriveMount user guide
 
-DriveMount lets you easily manage, mount and unmount remote network drives, and assign them drive letters. Supported protocols: SSH (SFTP), SMB (Samba) and NFS (v3). You keep a list of connections, mount or unmount each with one click, and DriveMount restores them at start-up and after network drops. It lives in the system tray.
+DriveMount lets you easily manage, mount and unmount remote network drives, and assign them drive letters. Supported protocols: SSH (SFTP), SMB (Samba) and NFS (v3). It also makes RAM disks, drives kept in this PC's memory. You keep a list of connections, mount or unmount each with one click, and DriveMount restores them at start-up and after network drops. It lives in the system tray.
 
 **Contents**
 
@@ -61,7 +61,7 @@ DriveMount still starts, and you can add and edit connections. A banner at the t
 
 ## 2. Adding a connection
 
-Choose **Add** on the toolbar (or press Ctrl+N). The *Add connection* page takes the place of the list. **Type** at the top chooses **SSH** (a server you reach over SSH/SFTP, below), **SMB** (a Windows or Samba share, see [Windows shares (SMB)](#windows-shares-smb)) or **NFS** (an NFSv3 export, see [NFS exports](#nfs-exports)).
+Choose **Add** on the toolbar (or press Ctrl+N). The *Add connection* page takes the place of the list. **Type** at the top chooses **SSH** (a server you reach over SSH/SFTP, below), **SMB** (a Windows or Samba share, see [Windows shares (SMB)](#windows-shares-smb)), **NFS** (an NFSv3 export, see [NFS exports](#nfs-exports)) or **RAM disk** (a drive in this PC's memory, see [RAM disks](#ram-disks)).
 
 | Field | What to enter |
 |---|---|
@@ -112,6 +112,37 @@ Drive and *Mount when DriveMount starts* are as for SSH. **Advanced** has:
 | **NFS port**, **Mount port** | Fixed ports, for a server whose portmapper (port 111) is off or blocked. Empty asks the portmapper. NFS is usually on 2049; the mount port depends on the server. | empty |
 | **Use reserved source port** | Connect from a port below 1024, which an export with the `secure` option (the default on Linux) asks for. Needs no administrator rights on Windows. | on |
 | **Reconnect automatically**, **Read-only**, **Cache (s)** | As for SSH, below. | on, off, 5 |
+
+### RAM disks
+
+With **Type** set to **RAM disk**, DriveMount makes a drive out of this PC's memory, through WinFsp. There is no server and nothing to log in to. It suits temporary files, builds and scratch work that should not wear an SSD. It is much faster than an SSD for programs that flush each write to the disk, such as databases; for plain copying it is not, as Windows already keeps files in memory for an ordinary disk.
+
+| Field | What to enter |
+|---|---|
+| **Name** | As for SSH. |
+| **Size** | From 16 MB to 80% of this PC's memory; above 50% a warning shows. It is a hard limit, for the files and a little for each file's entry: past it, programs are told that the disk is full. Memory is taken as the disk fills, not all at once. |
+| **Persistence** | What happens to the contents, below. |
+| **Image folder** | Where the contents are saved. Empty uses DriveMount's own folder ([section 10](#10-where-drivemount-keeps-things)). It cannot be on one of DriveMount's own drives. |
+| **Drive**, **Mount when DriveMount starts** | As for SSH. |
+
+**Persistence** decides what you can lose:
+
+| Mode | What is kept | What is lost |
+|---|---|---|
+| *None* | Nothing | **Everything**, when the drive is unmounted, when DriveMount quits and when Windows restarts |
+| *Save on unmount* | The contents are saved to an image file on unmount, on Quit and when you sign out or shut down, and loaded at the next mount | Changes since the last save, if DriveMount or Windows stops without unmounting: a crash, a power cut or a forced shutdown |
+| *Save on unmount and every N minutes* | The same, and also saved every 5 to 1440 minutes if something changed | The same, but at most about the last N minutes |
+
+Do not keep the only copy of anything important on a RAM disk, in any mode.
+
+- **Save now**, on the disk's page, saves at once in the two saving modes.
+- **Shutting down** waits for a save, with the reason "Saving RAM disk R:". Let it finish: choosing to shut down anyway keeps the previous image and loses what changed since.
+- **An image is replaced only when the new one is complete**, so the image folder needs room for both. Images are not encrypted: whoever can read the folder can read them.
+- **Deleting the RAM disk** from the list deletes its image files too.
+- **While it is mounted**, size, persistence, image folder and *Show as network drive* cannot be changed. The size cannot go below what the saved image holds.
+- **Sleep** keeps the contents. When memory runs short, Windows may move part of them to the page file on your disk, which makes the drive slower for a time.
+
+**Show as network drive** (under **Advanced**, off by default). A RAM disk is normally a *Local Disk* in Explorer. Such a disk cannot give programs its real path, so some fail or warn on it (some build tools, for example), and creating many small files is slower. Turn this on if a program has trouble with the drive or you work with many small files; the disk then appears under *Network locations*, like the others. Deleted files do not go to the Recycle Bin either way.
 
 ### Advanced
 
@@ -277,7 +308,7 @@ On a read-only drive, programs can open and copy files but not change them. Tryi
 
 **Quit** in the tray menu asks *Unmount N drives and quit?* if anything is mounted. While DriveMount is not running, none of its drives exist: they cannot be left behind, even after a crash.
 
-When you sign out or shut down Windows, DriveMount finishes its writes and unmounts everything without asking.
+When you sign out or shut down Windows, DriveMount finishes its writes and unmounts everything without asking. [RAM disks](#ram-disks) that keep their contents are saved first, which can hold the shutdown up; the contents of the others are lost.
 
 ---
 
@@ -435,6 +466,18 @@ DriveMount cannot read the key. Common causes:
 
 When choosing a file, DriveMount also refuses a public key (`.pub`) and a `.ppk` file, and says so under the field.
 
+#### The image of …: needs more than its size. (E-RAM-FULL)
+
+What the RAM disk saved no longer fits in it. Edit the RAM disk and make it larger.
+
+#### The saved image of …: is damaged. (E-RAM-IMAGE)
+
+The RAM disk's image file did not pass its check, so the disk was not mounted and the file was kept. **Mount empty** sets the file aside, with `.bad` at its end, and mounts an empty disk. If the message says a newer DriveMount made the image, install that version to read it. If it says the image folder is not available, connect the disk it is on, or edit the RAM disk and choose another folder.
+
+#### …: could not be saved. (E-RAM-SAVE)
+
+Saving a RAM disk failed, for the reason shown. The disk stays mounted with its contents and the previous image is kept. Free some space, or make the image folder available again, then choose **Save now**. If you unmount and it fails again, DriveMount asks before it drops the changes.
+
 #### Connection lost. (E-CONN-LOST)
 
 The connection dropped and *Reconnect automatically* is off, so the drive was removed. Choose **Retry** to mount again, or turn on *Reconnect automatically* in the connection's **Advanced** settings.
@@ -473,6 +516,7 @@ Something went wrong that DriveMount has no specific message for. See the log fo
 | Previous copy of that file | `%APPDATA%\DriveMount\config.toml.bak` (and `config.v<N>.bak` after an upgrade changed its format) |
 | Window size and position | `%APPDATA%\DriveMount\ui-state.toml` |
 | Log | `%LOCALAPPDATA%\DriveMount\logs\drivemount.log`, and up to 6 older ones, `drivemount.log.1` to `.6`, of at most 5 MiB each |
+| RAM disk images | `%LOCALAPPDATA%\DriveMount\ramdisks\<id>\<id>.dmram`, or `<id>.dmram` in the image folder you chose; `.dmram.bad` is one set aside as damaged |
 | Crash reports | `crash-<time>.txt` in the logs folder, and `last-crash-noticed` |
 | Saved passwords and passphrases | Windows Credential Manager, *Windows Credentials → Generic Credentials*, named `DriveMount:<id>:password`, `DriveMount:<id>:passphrase` and `DriveMount:<id>:jump-password` |
 | Trusted server keys | `%USERPROFILE%\.ssh\known_hosts`, shared with `ssh`; `known_hosts.lock` is left beside it, empty |
@@ -484,7 +528,7 @@ Something went wrong that DriveMount has no specific message for. See the log fo
 
 DriveMount sends nothing anywhere but to the servers you set up: no telemetry and no update checks.
 
-**Removing everything by hand** (for the portable zip, or after uninstalling without *Remove my settings*): quit DriveMount, then delete the `%APPDATA%\DriveMount` and `%LOCALAPPDATA%\DriveMount` folders, the `DriveMount:` entries in Credential Manager, and the registry keys above. Leave `known_hosts` alone if you use `ssh`.
+**Removing everything by hand** (for the portable zip, or after uninstalling without *Remove my settings*): quit DriveMount, then delete the `%APPDATA%\DriveMount` and `%LOCALAPPDATA%\DriveMount` folders, the `DriveMount:` entries in Credential Manager, and the registry keys above. The second folder holds the saved contents of RAM disks, unless you chose another image folder. Leave `known_hosts` alone if you use `ssh`.
 
 ---
 
